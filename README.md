@@ -36,6 +36,8 @@ cargo install --git https://github.com/carlos-alberto/open-prs
 This puts `open_prs` in `~/.cargo/bin`. Each source needs one of these:
 
 - A token of its own, with only the rights that open_prs needs; see [Tokens](#tokens)
+- [`gt`](https://gitea.com/gitea/cli) v2, logged in to the Forgejo or Gitea instance;
+  use `auth = "gt"` and `url` in the config, or `--gt URL`
 - Deprecated: [`gh`](https://cli.github.com), logged in, for GitHub sources, or
   [`tea`](https://gitea.com/gitea/tea), with a login, for Forgejo and Gitea sources. These
   logins have all your rights, and a later version will remove them; see
@@ -48,12 +50,13 @@ open_prs [-m/--mine] [-a/--approved | -n/--needs-review] [-w/--for-you] [-u/--ne
          [-f/--failing] [-d/--hide-drafts] [--text WORDS] [-g/--group repo|user]
          [-i/--interval SECONDS] [--notify | --no-notify] [--writes | --no-writes]
          [--confirm-quit | --no-confirm-quit]
-         [--github QUERY]... [--forgejo LOGIN]...
+         [--github QUERY]... [--forgejo LOGIN]... [--gt URL]...
 ```
 
 With no sources, it shows the PRs on github.com that involve you, through gh's login.
-`--github` and `--forgejo` also use the logins of gh and tea, so they are deprecated. The
-flags set how the TUI starts. The keys `m`, `a`, `n`, `w`, `u`, `f`, `d` and `g` toggle them
+`--github` and `--forgejo` also use the logins of gh and tea, so they are deprecated.
+`--gt https://git.example.com` uses gt's credentials for that instance. The flags set how
+the TUI starts. The keys `m`, `a`, `n`, `w`, `u`, `f`, `d` and `g` toggle them
 while it runs, and `/` changes the words. It reloads every SECONDS (default 60).
 
 | Key | Action |
@@ -162,7 +165,7 @@ didn't pass, the files it changes, and its last 10 comments and reviews. `↑` `
 
 It loads each time it opens, and shows the last preview of that PR while it loads. For a
 Forgejo or Gitea source that uses tea, tea doesn't give the files or each check, so the
-preview shows the CI state of them all. A source with a token gets the files and each check.
+preview shows the CI state of them all. A source with a token or gt gets the files and each check.
 
 ## Reviewers
 
@@ -184,7 +187,7 @@ header says `writes on`.
 
 The host tells each person it asks, so the panel says what `enter` does before you press
 it. On GitHub, the list has GitHub's suggestions, then the teams with access to the repo,
-then the users who can be assigned in it. With a token, Forgejo and Gitea give the people
+then the users who can be assigned in it. With a token or gt, Forgejo and Gitea give the people
 who can review, then the repo's teams. tea can't list who can review, so for a source that
 uses tea, the list has the authors of the source's PRs and the PR's reviewers, and no teams.
 
@@ -192,8 +195,8 @@ uses tea, the list has the authors of the source's PRs and the PR's reviewers, a
 
 Each source is a GitHub search, or the PRs on a Forgejo or Gitea. They come from, in order:
 
-1. `--github QUERY` and `--forgejo LOGIN`, each as many times as you like. Changes made with
-   `s` last until you quit. These sources use the logins of gh and tea, which are deprecated.
+1. `--github QUERY`, `--forgejo LOGIN` and `--gt URL`, each as many times as you like.
+   Changes made with `s` last until you quit. The gh and tea backends are deprecated.
 2. `$XDG_CONFIG_HOME/open_prs/config.toml`, else `~/.config/open_prs/config.toml`. Changes
    made with `s` save to this file, and keep its comments.
 3. Neither: one GitHub search for `involves:@me`, through gh's login, which is deprecated.
@@ -222,15 +225,34 @@ owner = "forgejo"              # only this user's or org's repos; without it, a 
 
 [[source]]
 kind = "forgejo"
+auth = "gt"                    # gt manages credentials and the connection
+url = "https://git.example.com"
+# owner = "acme"               # optional user or org filter
+
+[[source]]
+kind = "forgejo"
 login = "home"                 # deprecated: a name from `tea logins list`
 ```
 
-`s` shows each source, how many PRs it found, its Auth (`token`, `gh` or `tea`), and the
+`s` shows each source, how many PRs it found, its Auth (`token`, `gt`, `gh` or `tea`), and the
 error of a source that failed. For a source that uses gh or tea, it says that the source has
 all the rights of that login, and that this is deprecated. `a` adds a source with a token of
-its own, unless you pick gh or tea for Auth.
+its own, unless you pick gt, gh or tea for Auth.
 
 ![The Sources panel, with two token sources and a GitHub Enterprise source that failed](docs/sources.svg)
+
+### Using gt
+
+Log in first with `gt auth login --host https://git.example.com`, then run
+`open_prs --gt https://git.example.com`, or add a source with `auth = "gt"` and `url`.
+In the TUI, pick `forgejo` for Kind and `gt` for Auth, then enter the instance URL.
+`owner` filters to one user's or organization's repos; without it, a public instance
+can return PRs from every public repo.
+
+This backend calls `gt api` for PRs, previews, CI, files and reviewers, using gt's
+credentials and connection settings. Review changes still require `--writes` or
+`writes = true`. It doesn't use `login`, `token_command`, `token_env` or `allow_http`;
+configure gt itself for credentials and connections. gt support is not deprecated.
 
 ## Tokens
 

@@ -30,7 +30,7 @@ pub struct ListRow {
     pub state_style: Style,
     /// Why the last load failed
     pub error: Option<String>,
-    /// gh or tea, when it uses their login and not a token of its own
+    /// gh, tea or gt, when it uses their login and not a token of its own
     pub cli: Option<&'static str>,
 }
 
@@ -68,10 +68,14 @@ pub fn draw_list(frame: &mut Frame, area: Rect, list: &List, rows: &[ListRow], n
             ))
             .dim(),
         );
-        lines.push(
-            Line::from("This is deprecated. To give it a token, press e and pick token for Auth.")
+        if cli != "gt" {
+            lines.push(
+                Line::from(
+                    "This is deprecated. To give it a token, press e and pick token for Auth.",
+                )
                 .red(),
-        );
+            );
+        }
     }
     // The first line of the error of the source under the cursor
     if let Some(error) = rows.get(list.cursor).and_then(|r| r.error.as_deref()) {
@@ -158,7 +162,7 @@ impl Field {
         }
     }
 
-    /// It is a choice of two, which ← → and space change.
+    /// A choice which ← → and space change.
     fn choice(self) -> bool {
         matches!(self, Field::Kind | Field::Auth)
     }
@@ -172,8 +176,10 @@ pub struct Form {
     /// The index of the source it edits, or None to add one
     pub editing: Option<usize>,
     github: bool,
-    /// It uses a token of its own, not gh's or tea's login
+    /// It uses a token of its own instead of a CLI login
     token_auth: bool,
+    /// The Forgejo CLI choice when token authentication is off.
+    gt_auth: bool,
     name: String,
     query: String,
     hostname: String,
@@ -206,12 +212,13 @@ pub enum FormAction {
 }
 
 impl Form {
-    /// A form for a new source, which has a token of its own unless the user picks gh or tea.
+    /// A form for a new source, which uses a token unless the user picks a CLI backend.
     pub fn add(logins: Vec<String>) -> Self {
         Form {
             editing: None,
             github: true,
             token_auth: true,
+            gt_auth: false,
             name: String::new(),
             query: String::new(),
             hostname: String::new(),
@@ -254,6 +261,10 @@ impl Form {
                 form.github = false;
                 match login {
                     Login::Tea(login) => form.login = login.clone(),
+                    Login::Gt { url } => {
+                        form.gt_auth = true;
+                        form.url = url.clone();
+                    }
                     Login::Token {
                         url, allow_http, ..
                     } => {
@@ -270,7 +281,7 @@ impl Form {
 
     fn fields(&self) -> Vec<Field> {
         let mut fields = vec![Field::Kind, Field::Auth, Field::Name];
-        fields.extend(match (self.github, self.token_auth) {
+        fields.extend(match (self.github, self.token_auth || self.gt_auth) {
             (true, _) => [Field::Query, Field::Hostname],
             (false, true) => [Field::Url, Field::Owner],
             (false, false) => [Field::Login, Field::Owner],
@@ -307,9 +318,15 @@ impl Form {
         }
     }
 
-    /// gh or tea, for this kind.
+    /// The selected CLI backend for this kind.
     fn cli(&self) -> &'static str {
-        if self.github { "gh" } else { "tea" }
+        if self.github {
+            "gh"
+        } else if self.gt_auth {
+            "gt"
+        } else {
+            "tea"
+        }
     }
 
     /// What an empty field means.
@@ -365,8 +382,21 @@ impl Form {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.focus.choice() => {
                 if self.focus == Field::Kind {
                     self.github = !self.github;
-                } else {
+                } else if self.github {
                     self.token_auth = !self.token_auth;
+                    self.gt_auth = false;
+                } else {
+                    let current = if self.token_auth {
+                        0
+                    } else if self.gt_auth {
+                        2
+                    } else {
+                        1
+                    };
+                    let step = if key.code == KeyCode::Left { 2 } else { 1 };
+                    let next = (current + step) % 3;
+                    self.token_auth = next == 0;
+                    self.gt_auth = next == 2;
                 }
             }
             KeyCode::Backspace => {
@@ -414,6 +444,13 @@ impl Form {
                 } else {
                     source
                 }
+            }
+            (false, false) if self.gt_auth => {
+                let url = given(&self.url)
+                    .ok_or(("Give the URL of the Forgejo or Gitea".into(), Field::Url))?;
+                let url =
+                    check_url(&url, true).map_err(|e| (cap(&format!("{e:#}")), Field::Url))?;
+                Source::forgejo_gt(&url, owner, name)
             }
             (false, false) => {
                 let login = given(&self.login).ok_or(("Give a tea login".into(), Field::Login))?;
@@ -553,11 +590,19 @@ impl Form {
                 let mut spans = vec![label];
                 if field.choice() {
                     let options = match field {
-                        Field::Kind => [
+                        Field::Kind => vec![
                             ("github".to_owned(), self.github),
                             ("forgejo".to_owned(), !self.github),
                         ],
-                        _ => [
+                        Field::Auth if !self.github => vec![
+                            ("token".to_owned(), self.token_auth),
+                            (
+                                "tea (deprecated)".to_owned(),
+                                !self.token_auth && !self.gt_auth,
+                            ),
+                            ("gt".to_owned(), !self.token_auth && self.gt_auth),
+                        ],
+                        _ => vec![
                             ("token".to_owned(), self.token_auth),
                             (format!("{} (deprecated)", self.cli()), !self.token_auth),
                         ],
@@ -594,9 +639,13 @@ impl Form {
         if !self.token_auth {
             let note = format!("Uses {}'s login, with all its rights", self.cli());
             lines.push(Line::from(note).dim());
-            lines.push(Line::from("This is deprecated, and a later version will remove it.").red());
+            if self.cli() != "gt" {
+                lines.push(
+                    Line::from("This is deprecated, and a later version will remove it.").red(),
+                );
+            }
         }
-        if !self.github && !self.token_auth && !self.logins.is_empty() {
+        if !self.github && !self.token_auth && !self.gt_auth && !self.logins.is_empty() {
             lines.push(Line::from(format!("tea logins: {}", self.logins.join(", "))).dim());
         }
         if self.focus == Field::Token {
@@ -700,6 +749,37 @@ mod tests {
             FormAction::Save(source, _) => Some(source),
             _ => None,
         }
+    }
+
+    #[test]
+    fn gt_can_be_selected_saved_and_edited_without_a_token() {
+        let mut form = Form::add(vec![]);
+        form.on_key(key(KeyCode::Right)); // Forgejo
+        form.on_key(key(KeyCode::Tab)); // Auth
+        form.on_key(key(KeyCode::Left)); // token -> gt
+        assert!(form.fields().contains(&Field::Url));
+        assert!(!form.fields().contains(&Field::Token));
+        assert!(!form.fields().contains(&Field::Login));
+        assert_eq!(saved(&mut form), None);
+        assert_eq!(form.focus, Field::Url);
+        typed(&mut form, "https://git.example.com/forgejo/");
+        let source = saved(&mut form).unwrap();
+        assert_eq!(
+            source,
+            Source::forgejo_gt("https://git.example.com/forgejo", None, None)
+        );
+        let mut edited = Form::edit(0, &source, vec![], false);
+        assert_eq!(saved(&mut edited), Some(source));
+        let text = draw(&edited);
+        assert!(text.contains("Uses gt's login"));
+        assert!(!text.contains("This is deprecated"));
+        edited.focus = Field::Auth;
+        edited.on_key(key(KeyCode::Right)); // gt -> token
+        assert!(edited.fields().contains(&Field::Token));
+        edited.on_key(key(KeyCode::Right)); // token -> tea
+        assert!(edited.fields().contains(&Field::Login));
+        edited.on_key(key(KeyCode::Right)); // tea -> gt
+        assert_eq!(edited.cli(), "gt");
     }
 
     #[test]

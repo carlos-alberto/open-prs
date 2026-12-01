@@ -1,4 +1,4 @@
-//! Where to look for PRs: the `--github` and `--forgejo` flags, else the config file, else
+//! Where to look for PRs: the `--github`, `--forgejo` and `--gt` flags, else the config file, else
 //! the PRs on github.com that involve you.
 
 use std::env;
@@ -45,6 +45,8 @@ pub enum Login {
     /// A name from `tea logins list`: tea calls the host, with all the rights of that login.
     /// Deprecated, as is gh's login: see `deprecated`.
     Tea(String),
+    /// The API through gt, using its stored credentials for this instance.
+    Gt { url: String },
     /// The API of the Forgejo at `url`, with a token of its own
     Token {
         /// Such as https://git.example.com, without a / at the end
@@ -83,6 +85,17 @@ impl Source {
             name,
             kind: Kind::Forgejo {
                 login: Login::Tea(login.into()),
+                owner,
+            },
+        }
+    }
+
+    /// A Forgejo or Gitea instance through gt's credentials.
+    pub fn forgejo_gt(url: &str, owner: Option<String>, name: Option<String>) -> Self {
+        Self {
+            name,
+            kind: Kind::Forgejo {
+                login: Login::Gt { url: url.into() },
                 owner,
             },
         }
@@ -130,7 +143,7 @@ impl Source {
                 ..
             } => login,
             Kind::Forgejo {
-                login: Login::Token { url, .. },
+                login: Login::Token { url, .. } | Login::Gt { url },
                 ..
             } => url_host(url),
         }
@@ -145,7 +158,7 @@ impl Source {
                 ..
             } => login,
             Kind::Forgejo {
-                login: Login::Token { url, .. },
+                login: Login::Token { url, .. } | Login::Gt { url },
                 ..
             } => url_host(url),
         }
@@ -159,6 +172,7 @@ impl Source {
                 let at = match login {
                     Login::Tea(login) => format!("tea login {login}"),
                     Login::Token { .. } => self.host().to_owned(),
+                    Login::Gt { .. } => format!("gt at {}", self.host()),
                 };
                 match owner {
                     Some(owner) => format!("{at}, {owner}'s repos"),
@@ -180,7 +194,7 @@ impl Source {
         }
     }
 
-    /// The program whose login it uses, gh or tea, or None when it has a token of its own.
+    /// The CLI backend, or None when it has a token of its own.
     pub fn cli(&self) -> Option<&'static str> {
         match &self.kind {
             Kind::GitHub { token: None, .. } => Some("gh"),
@@ -188,6 +202,10 @@ impl Source {
                 login: Login::Tea(_),
                 ..
             } => Some("tea"),
+            Kind::Forgejo {
+                login: Login::Gt { .. },
+                ..
+            } => Some("gt"),
             _ => None,
         }
     }
@@ -306,7 +324,10 @@ enum Entry {
 /// What to say about the sources that use the login of gh or tea, which is deprecated; None
 /// when each source has a token of its own.
 pub fn deprecated(sources: &[Source]) -> Option<String> {
-    let users: Vec<&Source> = sources.iter().filter(|s| s.cli().is_some()).collect();
+    let users: Vec<&Source> = sources
+        .iter()
+        .filter(|s| matches!(s.cli(), Some("gh" | "tea")))
+        .collect();
     let who = match users.as_slice() {
         [] => return None,
         [one] => format!("{} uses {}'s login", one.name(), one.cli().unwrap_or("gh")),
@@ -333,6 +354,7 @@ enum Auth {
     Token,
     Gh,
     Tea,
+    Gt,
 }
 
 /// `$XDG_CONFIG_HOME/open_prs/config.toml`, else `~/.config/open_prs/config.toml`.
@@ -346,17 +368,21 @@ pub fn path() -> Option<PathBuf> {
 
 /// The sources to load, and the settings. The flags replace the config file, and with
 /// neither, it searches github.com for `involves:@me`.
-pub fn load(github: &[String], forgejo: &[String]) -> Result<Config> {
+pub fn load(github: &[String], forgejo: &[String], gt: &[String]) -> Result<Config> {
     let config = |sources, origin, settings| Config {
         sources,
         origin,
         settings,
     };
-    if !github.is_empty() || !forgejo.is_empty() {
+    if !github.is_empty() || !forgejo.is_empty() || !gt.is_empty() {
         let github = github.iter().map(|q| Source::github(q, None, None));
         let forgejo = forgejo.iter().map(|l| Source::forgejo(l, None, None));
+        let gt = gt
+            .iter()
+            .map(|url| Ok(Source::forgejo_gt(&check_url(url, true)?, None, None)))
+            .collect::<Result<Vec<_>>>()?;
         return Ok(config(
-            github.chain(forgejo).collect(),
+            github.chain(forgejo).chain(gt).collect(),
             Origin::Flags,
             Settings::default(),
         ));
@@ -423,7 +449,9 @@ fn source(entry: Entry) -> Result<Source> {
             let token = match auth {
                 None | Some(Auth::Gh) => None,
                 Some(Auth::Token) => Some(found),
-                Some(Auth::Tea) => bail!("a github source has auth = \"token\" or \"gh\""),
+                Some(Auth::Tea | Auth::Gt) => {
+                    bail!("a github source has auth = \"token\" or \"gh\"")
+                }
             };
             let query = query.unwrap_or_else(|| DEFAULT_QUERY.into());
             Ok(Source {
@@ -459,6 +487,17 @@ fn source(entry: Entry) -> Result<Source> {
                     )?;
                     Login::Tea(login)
                 }
+                Some(Auth::Gt) => {
+                    if login.is_some() || allow_http.is_some() {
+                        bail!(
+                            "auth = \"gt\" uses url, without login or allow_http; gt manages its connection"
+                        );
+                    }
+                    let url = url.context("a forgejo source with auth = \"gt\" needs url")?;
+                    Login::Gt {
+                        url: check_url(&url, true)?,
+                    }
+                }
                 Some(Auth::Token) => {
                     if login.is_some() {
                         bail!("login is for tea; with auth = \"token\", give url");
@@ -474,7 +513,7 @@ fn source(entry: Entry) -> Result<Source> {
                         token: found,
                     }
                 }
-                Some(Auth::Gh) => bail!("a forgejo source has auth = \"token\" or \"tea\""),
+                Some(Auth::Gh) => bail!("a forgejo source has auth = \"token\", \"gt\" or \"tea\""),
             };
             Ok(Source {
                 name,
@@ -581,6 +620,7 @@ fn write(table: &mut Table, source: &Source) {
     let token = source.token().unwrap_or(&none);
     // A source that uses gh or tea keeps an auth key that says so, and gets none when it has none
     let auth = match source.cli() {
+        Some("gt") => Some("gt"),
         Some(cli) => table
             .get("auth")
             .and_then(Item::as_str)
@@ -604,7 +644,7 @@ fn write(table: &mut Table, source: &Source) {
         Kind::Forgejo { login, owner } => {
             let (login, url) = match login {
                 Login::Tea(login) => (Some(login.as_str()), None),
-                Login::Token { url, .. } => (None, Some(url.as_str())),
+                Login::Token { url, .. } | Login::Gt { url } => (None, Some(url.as_str())),
             };
             (
                 "forgejo",
@@ -672,6 +712,60 @@ fn set(table: &mut Table, key: &str, new: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gt_sources_round_trip_and_flags_select_the_host() {
+        let text = "[[source]]\nkind = \"forgejo\"\nauth = \"gt\"\nurl = \"https://git.example.com/forgejo/\"\nowner = \"acme\"\n";
+        let current = parse(text).unwrap();
+        let expected =
+            Source::forgejo_gt("https://git.example.com/forgejo", Some("acme".into()), None);
+        assert_eq!(current.as_slice(), std::slice::from_ref(&expected));
+        assert_eq!(expected.cli(), Some("gt"));
+        assert_eq!(expected.name(), "git.example.com");
+        assert_eq!(expected.token(), None);
+        assert_eq!(deprecated(&current), None);
+        let file = TempFile::new("gt", Some(text));
+        let renamed = Source {
+            name: Some("Work".into()),
+            ..expected
+        };
+        save(&file.0, &current, &Change::Update(0, renamed.clone())).unwrap();
+        assert_eq!(
+            parse(&file.read()).unwrap().as_slice(),
+            std::slice::from_ref(&renamed)
+        );
+        // A newly added gt source must retain explicit auth when saved.
+        save(
+            &file.0,
+            &[renamed],
+            &Change::Add(Source::forgejo_gt("https://other.example.com", None, None)),
+        )
+        .unwrap();
+        assert_eq!(parse(&file.read()).unwrap()[1].cli(), Some("gt"));
+        let flags = load(&[], &[], &["https://git.example.com/".into()]).unwrap();
+        assert_eq!(
+            flags.sources,
+            [Source::forgejo_gt("https://git.example.com", None, None)]
+        );
+        assert_eq!(flags.origin, Origin::Flags);
+        assert!(load(&[], &[], &["not-a-url".into()]).is_err());
+    }
+
+    #[test]
+    fn gt_rejects_credentials_and_settings_it_would_ignore() {
+        let base =
+            "[[source]]\nkind = \"forgejo\"\nauth = \"gt\"\nurl = \"https://git.example.com\"\n";
+        for extra in [
+            "login = \"tea-login\"",
+            "allow_http = true",
+            "token_env = \"TOKEN\"",
+            "token_command = \"secret\"",
+        ] {
+            assert!(parse(&format!("{base}{extra}\n")).is_err());
+        }
+        assert!(parse("[[source]]\nkind = \"forgejo\"\nauth = \"gt\"").is_err());
+        assert!(parse("[[source]]\nkind = \"github\"\nauth = \"gt\"").is_err());
+    }
 
     #[test]
     fn the_sources_that_use_gh_or_tea_are_deprecated() {
@@ -744,7 +838,7 @@ mod tests {
 
     #[test]
     fn flags_replace_the_file() {
-        let config = load(&["org:a".into()], &["work".into()]).unwrap();
+        let config = load(&["org:a".into()], &["work".into()], &[]).unwrap();
         assert_eq!(
             config.sources,
             [

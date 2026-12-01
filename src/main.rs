@@ -1,6 +1,6 @@
 //! List open PRs on GitHub, Forgejo and Gitea with their review and CI status, in a TUI.
 //!
-//! The sources come from --github and --forgejo, else from the config file, else it searches
+//! The sources come from --github, --forgejo and --gt, else from the config file, else it searches
 //! github.com for the PRs that involve you. s in the TUI adds, edits and deletes them.
 //!
 //! The flags set how the TUI starts, and m, a, n, w, u, f, d and g toggle them while it runs.
@@ -38,12 +38,12 @@ use crate::seen::Seen;
 #[command(
     name = "open_prs",
     about = "List open PRs on GitHub, Forgejo and Gitea with their review and CI status.",
-    after_help = "Sources: --github and --forgejo replace the ones in the config file \
+    after_help = "Sources: --github, --forgejo and --gt replace the ones in the config file \
                   ($XDG_CONFIG_HOME/open_prs/config.toml, else ~/.config/open_prs/config.toml). \
-                  With neither, it searches github.com for involves:@me. A source with \
+                  Without source flags or a config file, it searches github.com for involves:@me. A source with \
                   auth = \"token\" uses a token of its own, from its token_command, the \
-                  keychain or its token_env; the others use the login of gh or tea, which is \
-                  deprecated: a later version will remove it.\n\
+                  keychain or its token_env. auth = \"gt\" uses gt api; gh and tea logins are \
+                  deprecated: a later version will remove them.\n\
                   Keys: enter/o open the PR in the browser, p preview it, v ask for reviews \
                   (with --writes or writes = true in the config file), \
                   y copy its URL, \
@@ -118,6 +118,9 @@ struct Args {
     /// logins (more than once for more logins)
     #[arg(long, value_name = "LOGIN")]
     forgejo: Vec<String>,
+    /// Show Forgejo or Gitea PRs through gt's credentials for this instance (repeatable)
+    #[arg(long, value_name = "URL")]
+    gt: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -137,7 +140,7 @@ fn main() -> ExitCode {
         hide_drafts: args.hide_drafts,
         text: args.text,
     };
-    let config = match config::load(&args.github, &args.forgejo) {
+    let config = match config::load(&args.github, &args.forgejo, &args.gt) {
         Ok(config) => config,
         Err(e) => {
             eprintln!("open_prs: {e:#}");

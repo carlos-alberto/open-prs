@@ -1396,7 +1396,7 @@ impl App {
         match &self.origin {
             Origin::File(path) => format!("Changes save to {}", tilde(&path.display().to_string())),
             Origin::Flags => {
-                "These come from --github and --forgejo, so changes last until you quit".into()
+                "These come from --github, --forgejo or --gt, so changes last until you quit".into()
             }
             Origin::Nowhere => {
                 "There is no home folder to save to, so changes last until you quit".into()

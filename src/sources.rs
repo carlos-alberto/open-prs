@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
@@ -35,6 +35,10 @@ pub fn fetch(source: &Source) -> Result<Vec<Pr>> {
             login: Login::Tea(login),
             owner,
         } => forgejo(source.name(), login, owner.as_deref()),
+        Kind::Forgejo {
+            login: Login::Gt { url },
+            owner,
+        } => forgejo_api(source.name(), &Gt { url }, owner.as_deref()),
         Kind::Forgejo { owner, .. } => forgejo_api(source.name(), &api(source)?, owner.as_deref()),
     };
     refused(source, found)
@@ -56,6 +60,10 @@ pub fn preview(source: &Source, pr: &Pr) -> Result<Preview> {
             login: Login::Tea(login),
             ..
         } => forgejo_preview(login, &pr.repo, pr.number),
+        Kind::Forgejo {
+            login: Login::Gt { url },
+            ..
+        } => forgejo_api_preview(&Gt { url }, &pr.repo, pr.number),
         Kind::Forgejo { .. } => forgejo_api_preview(&api(source)?, &pr.repo, pr.number),
     };
     refused(source, found)
@@ -78,6 +86,10 @@ pub fn reviewers(source: &Source, pr: &Pr, known: &[String]) -> Result<Reviewers
             login: Login::Tea(login),
             ..
         } => forgejo_reviewers(login, pr, known),
+        Kind::Forgejo {
+            login: Login::Gt { url },
+            ..
+        } => forgejo_api_reviewers(&Gt { url }, pr),
         Kind::Forgejo { .. } => forgejo_api_reviewers(&api(source)?, pr),
     };
     refused(source, found)
@@ -112,8 +124,16 @@ pub fn request_reviews(source: &Source, pr: &Pr, change: &review::Change) -> Res
             cmd.extend(args.iter().map(String::as_str));
             run(&cmd).map(|_| ())
         }
-        Kind::Forgejo { .. } => {
-            let http = api(source)?;
+        Kind::Forgejo { login, .. } => {
+            let client;
+            let gt;
+            let http: &dyn Http = if let Login::Gt { url } = login {
+                gt = Gt { url };
+                &gt
+            } else {
+                client = api(source)?;
+                &client
+            };
             review_calls(&format!("repos/{}/pulls/{}", pr.repo, pr.number), change)
                 .iter()
                 .try_for_each(|call| {
@@ -152,7 +172,7 @@ fn api(source: &Source) -> Result<Client> {
                 false,
             )
         }
-        Kind::Forgejo { .. } => bail!("{} uses tea's login", source.name()),
+        Kind::Forgejo { .. } => bail!("{} uses a CLI login", source.name()),
     }
 }
 
@@ -177,12 +197,17 @@ fn logins() -> Result<Vec<TeaLogin>> {
 }
 
 fn run(cmd: &[&str]) -> Result<String> {
+    let out = run_output(cmd)?;
+    String::from_utf8(out.stdout).with_context(|| format!("{} printed invalid UTF-8", cmd[0]))
+}
+
+fn run_output(cmd: &[&str]) -> Result<Output> {
     let mut command = Command::new(cmd[0]);
-    // gh and tea need their own settings, but not the tokens of the other sources
+    // CLI backends need their own settings, but not the tokens of the other sources
     for name in token::hidden() {
         command.env_remove(name);
     }
-    // stdin is null, so gh or tea can't read the keys meant for the TUI
+    // stdin is null, so CLI backends can't read the keys meant for the TUI
     let out = command
         .args(&cmd[1..])
         .stdin(Stdio::null())
@@ -201,7 +226,64 @@ fn run(cmd: &[&str]) -> Result<String> {
             message => bail!("{message}"),
         }
     }
-    String::from_utf8(out.stdout).with_context(|| format!("{} printed invalid UTF-8", cmd[0]))
+    Ok(out)
+}
+
+/// Uses gt's credentials without reading them into open_prs. The same API parsing and
+/// pagination as the token backend apply; --include puts headers on stderr, not in JSON.
+struct Gt<'a> {
+    url: &'a str,
+}
+
+impl Gt<'_> {
+    fn args(&self, method: &str, path: &str, body: Option<&Value>) -> Vec<String> {
+        let mut args = vec![
+            "gt".into(),
+            "api".into(),
+            path.into(),
+            "--host".into(),
+            self.url.into(),
+            "--no-input".into(),
+            "--method".into(),
+            method.into(),
+        ];
+        if let Some(body) = body {
+            // Review requests have an object body; typed fields preserve its arrays.
+            for (key, value) in body.as_object().expect("review request object") {
+                args.extend(["--field".into(), format!("{key}={value}")]);
+            }
+        } else {
+            args.push("--include".into());
+        }
+        args
+    }
+
+    fn reply(body: Vec<u8>, headers: &[u8]) -> Result<crate::http::Reply> {
+        let headers = String::from_utf8_lossy(headers);
+        let next = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("link")
+                .then(|| crate::http::next_link(value))
+                .flatten()
+        });
+        Ok(crate::http::Reply {
+            body: String::from_utf8(body).context("gt printed invalid UTF-8")?,
+            next,
+        })
+    }
+}
+
+impl Http for Gt<'_> {
+    fn get(&self, path: &str) -> Result<crate::http::Reply> {
+        let args = self.args("GET", path, None);
+        let out = run_output(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Self::reply(out.stdout, &out.stderr)
+    }
+
+    fn send(&self, method: &str, path: &str, body: &Value) -> Result<String> {
+        let args = self.args(method, path, Some(body));
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
 }
 
 /// How a GitHub source reaches GitHub: through gh's login, or the API with its own token.
@@ -2045,6 +2127,56 @@ mod tests {
             body: String::new(),
             created: None,
         }
+    }
+
+    #[test]
+    fn gt_preserves_the_host_json_fields_and_pagination() {
+        let gt = Gt {
+            url: "https://git.example.com/forgejo",
+        };
+        let args = gt.args(
+            "DELETE",
+            "/repos/acme/app/pulls/1/requested_reviewers",
+            Some(&json!({
+                "reviewers": ["amy"], "team_reviewers": ["engineering"]
+            })),
+        );
+        assert_eq!(
+            &args[..9],
+            [
+                "gt",
+                "api",
+                "/repos/acme/app/pulls/1/requested_reviewers",
+                "--host",
+                "https://git.example.com/forgejo",
+                "--no-input",
+                "--method",
+                "DELETE",
+                "--field"
+            ]
+        );
+        for (key, expected) in [
+            ("reviewers", json!(["amy"])),
+            ("team_reviewers", json!(["engineering"])),
+        ] {
+            let field = args
+                .iter()
+                .find_map(|a| a.strip_prefix(&format!("{key}=")))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(field).unwrap(), expected);
+        }
+        let reply = Gt::reply(
+            br#"[{"number":1}]"#.to_vec(),
+            b"HTTP/1.1 200 OK\nLiNk: <https://git.example.com/forgejo/api/v1/x?page=2>; rel=\"next\"\n"
+        ).unwrap();
+        assert_eq!(reply.body, r#"[{"number":1}]"#);
+        assert_eq!(
+            reply.next.as_deref(),
+            Some("https://git.example.com/forgejo/api/v1/x?page=2")
+        );
+        let next = gt.args("GET", reply.next.as_deref().unwrap(), None);
+        assert_eq!(next[2], reply.next.unwrap());
+        assert_eq!(next.last().unwrap(), "--include");
     }
 
     #[test]
