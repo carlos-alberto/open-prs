@@ -53,6 +53,7 @@ pub fn draw_list(frame: &mut Frame, area: Rect, list: &List, rows: &[ListRow], n
         keys(&[
             ("a", "Add"),
             ("e", "Edit"),
+            ("r", "Retry"),
             ("d", "Delete"),
             ("esc", "Close"),
         ])

@@ -23,6 +23,7 @@ use crate::config::{self, Change, Origin, Source};
 use crate::desktop;
 use crate::manage::{self, Form, FormAction, List, ListRow};
 use crate::notify::{self, Notice};
+use crate::palette::{self, Palette};
 use crate::pr::{Filter, Group, Note, Pr, Status, age, pick, shared_owner};
 use crate::preview::{self, Preview};
 use crate::reviewers::{self, Picker, Reviewers};
@@ -37,10 +38,13 @@ const ERROR_TIMEOUT: Duration = Duration::from_secs(15);
 const DEPRECATED_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The keys in the footer, most useful first; it shows as many as fit.
-const FOOTER: [(&str, &str); 19] = [
+const FOOTER: [(&str, &str); 22] = [
     ("o", "Open"),
     ("p", "Preview"),
     ("/", "Filter"),
+    (":", "Actions"),
+    ("t", "View"),
+    ("X", "Reset filters"),
     ("←→", "Columns"),
     ("c", "Checks"),
     ("u", "New"),
@@ -165,7 +169,7 @@ impl TableLayout {
 }
 
 /// Every key, for the help panel.
-const HELP: [(&str, &str); 23] = [
+const HELP: [(&str, &str); 29] = [
     (
         "enter, o",
         "Open the PR in the browser, and mark it as seen",
@@ -179,6 +183,15 @@ const HELP: [(&str, &str); 23] = [
         "Filter by words in the repo, number, title, author or host",
     ),
     ("esc", "Clear the words"),
+    (":", "Search and run an action"),
+    ("t", "Switch compact / full table (automatic until changed)"),
+    ("X", "Reset all filters, including search words"),
+    ("R", "Retry failed sources, including while others load"),
+    ("tab", "In a split preview, focus the list or details"),
+    (
+        "F",
+        "In a preview, switch full screen / split on wide terminals",
+    ),
     ("c", "Open the PR's CI runs"),
     (
         "v",
@@ -234,6 +247,9 @@ struct Feed {
     start: bool,
     /// It loaded since the source last changed, so a load can say what changed
     loaded: bool,
+    last_success: Option<Timestamp>,
+    /// Kept during retries until a refresh succeeds.
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,9 +262,10 @@ enum State {
 
 enum Mode {
     Table,
+    Palette(Palette),
     /// Typing the words of the filter
     Search,
-    Help,
+    Help(usize),
     Sources(List),
     Form(Form),
     Preview(Box<View>),
@@ -271,6 +288,7 @@ struct View {
     max_scroll: usize,
     /// The lines in a page, from the last draw
     page: usize,
+    list_focus: bool,
 }
 
 struct Toast {
@@ -300,6 +318,11 @@ pub struct App {
     table: TableState,
     /// Where the table was last drawn, to map mouse clicks to rows
     table_area: Rect,
+    /// None chooses compact automatically below 120 columns.
+    compact: Option<bool>,
+    split_preview: bool,
+    preview_fullscreen: bool,
+    preview_area: Rect,
     toasts: Vec<Toast>,
     /// The last preview of each PR, to show while it loads again
     previews: HashMap<String, Preview>,
@@ -395,6 +418,8 @@ impl App {
                 state: State::Loaded,
                 start,
                 loaded: false,
+                last_success: None,
+                error: None,
             })
             .collect::<Vec<_>>();
         App {
@@ -412,6 +437,10 @@ impl App {
             scroll: 0,
             table: TableState::new(),
             table_area: Rect::default(),
+            compact: None,
+            split_preview: false,
+            preview_fullscreen: false,
+            preview_area: Rect::default(),
             toasts: Vec::new(),
             previews: HashMap::new(),
             seen,
@@ -514,9 +543,12 @@ impl App {
                 feed.prs = prs;
                 feed.state = State::Loaded;
                 feed.loaded = true;
+                feed.last_success = Some(Timestamp::now());
+                feed.error = None;
             }
             Err(error) => {
                 feed.state = State::Failed(error.clone());
+                feed.error = Some(error.clone());
                 let title = format!("{} failed", feed.source.name());
                 self.notify(title, error, true, ERROR_TIMEOUT);
             }
@@ -702,6 +734,8 @@ impl App {
                     state: State::Loaded,
                     start: true,
                     loaded: false,
+                    last_success: None,
+                    error: None,
                 });
                 self.next_id += 1;
                 self.fetch(self.feeds.len() - 1);
@@ -715,6 +749,8 @@ impl App {
                     state: State::Loaded,
                     start: true,
                     loaded: false,
+                    last_success: None,
+                    error: None,
                 };
                 self.next_id += 1;
                 self.fetch(i);
@@ -731,8 +767,28 @@ impl App {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
             Event::Mouse(mouse) if matches!(self.mode, Mode::Table) => self.on_mouse(mouse),
+            Event::Mouse(mouse)
+                if self.split_preview
+                    && matches!(self.mode, Mode::Preview(_))
+                    && self.table_area.contains((mouse.column, mouse.row).into()) =>
+            {
+                let previous = self.selected().map(|p| p.url.clone());
+                if let Mode::Preview(view) = &mut self.mode {
+                    view.list_focus = true;
+                }
+                self.on_mouse(mouse);
+                let different_preview = matches!(&self.mode, Mode::Preview(v) if self.selected().is_some_and(|p| p.url != v.pr.url));
+                if self.selected().map(|p| p.url.clone()) != previous || different_preview {
+                    self.preview();
+                }
+            }
             Event::Mouse(mouse) => {
                 if let Mode::Preview(view) = &mut self.mode {
+                    if self.split_preview
+                        && self.preview_area.contains((mouse.column, mouse.row).into())
+                    {
+                        view.list_focus = false;
+                    }
                     match mouse.kind {
                         MouseEventKind::ScrollDown => view.scroll_by(3),
                         MouseEventKind::ScrollUp => view.scroll_by(-3),
@@ -751,15 +807,29 @@ impl App {
         }
         match std::mem::replace(&mut self.mode, Mode::Table) {
             Mode::Table => self.on_table_key(key),
+            Mode::Palette(palette) => self.on_palette_key(palette, key),
             Mode::Sources(list) => self.on_sources_key(list, key),
             Mode::Form(form) => self.on_form_key(form, key),
             Mode::Search => self.on_search_key(key),
             Mode::Preview(view) => self.on_preview_key(view, key),
             Mode::Reviewers(picker) => self.on_reviewers_key(picker, key),
-            // Any key closes the help
-            Mode::Help => {}
+            Mode::Help(scroll) => self.on_help_key(scroll, key),
             Mode::ConfirmQuit => self.on_confirm_quit_key(key),
         }
+    }
+
+    fn on_help_key(&mut self, scroll: usize, key: KeyEvent) {
+        let page = usize::from(self.table_area.height.saturating_sub(2)).max(1);
+        let scroll = match key.code {
+            KeyCode::Down => scroll.saturating_add(1),
+            KeyCode::Up => scroll.saturating_sub(1),
+            KeyCode::PageDown => scroll.saturating_add(page),
+            KeyCode::PageUp => scroll.saturating_sub(page),
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            _ => return,
+        };
+        self.mode = Mode::Help(scroll);
     }
 
     /// A second q does nothing, so holding q can't accidentally quit.
@@ -782,6 +852,13 @@ impl App {
             KeyCode::Char('c') => self.open(|p| &p.checks_url),
             KeyCode::Char('y') => self.copy_url(),
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char('R') => self.retry_failed(),
+            KeyCode::Char(':') => self.mode = Mode::Palette(Palette::default()),
+            KeyCode::Char('X') => self.reset_filters(),
+            KeyCode::Char('t') => {
+                self.compact = Some(!self.is_compact(self.table_area.width));
+                self.scroll = 0;
+            }
             KeyCode::Char('m') => self.toggle(|f| &mut f.mine),
             KeyCode::Char('a') => self.toggle_status(Status::Approved),
             KeyCode::Char('n') => self.toggle_status(Status::Needs),
@@ -796,7 +873,7 @@ impl App {
                 self.show();
             }
             KeyCode::Char('s') => self.mode = Mode::Sources(List::default()),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => self.mode = Mode::Help(0),
             KeyCode::Char('/') => self.mode = Mode::Search,
             KeyCode::Esc if !self.filter.text.is_empty() => {
                 self.filter.text.clear();
@@ -812,6 +889,51 @@ impl App {
             KeyCode::End => self.move_cursor(isize::MAX),
             _ => {}
         }
+    }
+
+    fn on_palette_key(&mut self, mut palette: Palette, key: KeyEvent) {
+        match palette.on_key(key) {
+            palette::Outcome::Keep => self.mode = Mode::Palette(palette),
+            palette::Outcome::Close => {}
+            palette::Outcome::Run(action) => match action {
+                palette::Action::Key(c) => {
+                    self.on_table_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                }
+                palette::Action::Compact => {
+                    self.compact = Some(true);
+                    self.scroll = 0;
+                }
+                palette::Action::Full => {
+                    self.compact = Some(false);
+                    self.scroll = 0;
+                }
+                palette::Action::GroupRepo => {
+                    self.group = Group::Repo;
+                    self.show();
+                }
+                palette::Action::GroupUser => {
+                    self.group = Group::User;
+                    self.show();
+                }
+            },
+        }
+    }
+
+    fn reset_filters(&mut self) {
+        self.filter = Filter::default();
+        self.show();
+    }
+
+    fn retry_failed(&mut self) {
+        for i in 0..self.feeds.len() {
+            if self.feeds[i].error.is_some() && self.feeds[i].state != State::Loading {
+                self.fetch(i);
+            }
+        }
+    }
+
+    fn is_compact(&self, width: u16) -> bool {
+        self.compact.unwrap_or(width < 120)
     }
 
     /// Shows the preview of the PR under the cursor, which counts as seeing it, and loads it
@@ -836,6 +958,7 @@ impl App {
             scroll: 0,
             max_scroll: 0,
             page: 1,
+            list_focus: true,
         }));
     }
 
@@ -955,6 +1078,42 @@ impl App {
     fn on_preview_key(&mut self, mut view: Box<View>, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('p' | 'q') => return,
+            KeyCode::Char('F') => self.preview_fullscreen = !self.preview_fullscreen,
+            KeyCode::Char('t') => {
+                self.compact = Some(!self.is_compact(self.table_area.width));
+                self.scroll = 0;
+            }
+            KeyCode::Tab if self.split_preview => view.list_focus = !view.list_focus,
+            KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+            | KeyCode::Home
+            | KeyCode::End
+                if self.split_preview && view.list_focus =>
+            {
+                let by = match key.code {
+                    KeyCode::Down => 1,
+                    KeyCode::Up => -1,
+                    KeyCode::PageDown => {
+                        isize::try_from(self.table_area.height.saturating_sub(1)).unwrap_or(1)
+                    }
+                    KeyCode::PageUp => {
+                        -isize::try_from(self.table_area.height.saturating_sub(1)).unwrap_or(1)
+                    }
+                    KeyCode::Home => isize::MIN,
+                    _ => isize::MAX,
+                };
+                // Opening a new PR may remove it from the unread filter. In that case
+                // the next row is already selected, so Down must not skip over it.
+                if key.code != KeyCode::Down || self.rows.iter().any(|p| p.url == view.pr.url) {
+                    self.move_cursor(by);
+                }
+                if self.selected().is_some_and(|p| p.url != view.pr.url) {
+                    self.preview();
+                    return;
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => view.scroll_by(1),
             KeyCode::Up | KeyCode::Char('k') => view.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => view.scroll_by(view.page as isize),
@@ -981,6 +1140,9 @@ impl App {
                 if let Some(next) = next.filter(|n| *n < self.rows.len()) {
                     self.table.select(Some(next));
                     self.preview();
+                    if let Mode::Preview(next_view) = &mut self.mode {
+                        next_view.list_focus = view.list_focus;
+                    }
                     return;
                 }
             }
@@ -1066,6 +1228,9 @@ impl App {
                 return;
             }
             KeyCode::Char('d') => list.confirm = true,
+            KeyCode::Char('r') if self.feeds[list.cursor].state != State::Loading => {
+                self.fetch(list.cursor)
+            }
             _ => {}
         }
         self.mode = Mode::Sources(list);
@@ -1146,7 +1311,7 @@ impl App {
                     return;
                 }
                 // Like Enter, a click on the row under the cursor opens it
-                if self.table.selected() == Some(index) {
+                if self.table.selected() == Some(index) && !matches!(self.mode, Mode::Preview(_)) {
                     self.open_pr();
                 } else {
                     self.table.select(Some(index));
@@ -1242,18 +1407,30 @@ impl App {
 
     fn subtitle(&self) -> String {
         let new = self.rows.iter().filter(|p| p.new).count();
-        let count = match new {
-            0 => format!("{} PRs", self.rows.len()),
-            new => format!("{} PRs, {new} new", self.rows.len()),
+        let count = if self.filter.describe().is_empty() {
+            format!("{} PRs", self.rows.len())
+        } else {
+            format!("{} of {} PRs", self.rows.len(), self.total_prs())
+        };
+        let count = if new == 0 {
+            count
+        } else {
+            format!("{count}, {new} new")
         };
         let mut parts = vec![count, format!("by {}", self.group.name())];
+        let failed = self.feeds.iter().filter(|f| f.error.is_some()).count();
+        if failed > 0 {
+            parts.push(format!(
+                "{failed} {} failed",
+                if failed == 1 { "source" } else { "sources" }
+            ));
+        }
         if self.notifications {
             parts.push("notifications on".into());
         }
         if self.writes {
             parts.push("writes on".into());
         }
-        parts.extend(self.filter.describe());
         let mut loading: Vec<_> = self
             .feeds
             .iter()
@@ -1273,23 +1450,190 @@ impl App {
         parts.join(" · ")
     }
 
+    fn total_prs(&self) -> usize {
+        self.feeds
+            .iter()
+            .flat_map(|f| &f.prs)
+            .map(|p| p.url.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    fn filter_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let filters = self.filter.describe();
+        if filters.is_empty() {
+            return Vec::new();
+        }
+        let text = format!(
+            "Filters: {}  ·  X reset all",
+            filters
+                .iter()
+                .map(|f| format!("[{f}]"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        wrap(&text, width.max(1))
+            .into_iter()
+            .map(|line| Line::raw(line).cyan())
+            .collect()
+    }
+
+    fn health_lines(&self, width: u16) -> Vec<Line<'static>> {
+        self.feeds
+            .iter()
+            .filter(|f| f.error.is_some())
+            .flat_map(|f| {
+                let state = if f.state == State::Loading {
+                    "retrying"
+                } else {
+                    "refresh failed"
+                };
+                let success = f.last_success.map_or_else(
+                    || "never loaded".into(),
+                    |t| format!("last success {}", since(t, Timestamp::now())),
+                );
+                let text = format!(
+                    "{}: {state} · {success} · R retry · s details",
+                    clean(f.source.name())
+                );
+                wrap(&text, width.max(1))
+                    .into_iter()
+                    .map(|line| Line::raw(line).yellow())
+            })
+            .collect()
+    }
+
+    fn empty_message(&self) -> (&'static str, &'static str) {
+        if self.feeds.is_empty() {
+            ("No sources configured", "Press s to add a source.")
+        } else if self
+            .feeds
+            .iter()
+            .all(|f| matches!(f.state, State::Failed(_)))
+        {
+            (
+                "All sources failed",
+                "Press R to retry or s to inspect sources and credentials.",
+            )
+        } else if self.total_prs() > 0 {
+            (
+                "Filters hide every PR",
+                "Press X to reset all filters, or / to change the search.",
+            )
+        } else if self
+            .feeds
+            .iter()
+            .any(|f| f.state == State::Loading || (!f.loaded && f.error.is_none()))
+        {
+            (
+                "Loading pull requests…",
+                "Sources appear as soon as they answer. Press s for source status.",
+            )
+        } else if self.feeds.iter().any(|f| f.error.is_some()) {
+            (
+                "No PRs from available sources",
+                "Some sources failed. Press R to retry or s for details.",
+            )
+        } else {
+            (
+                "No open pull requests",
+                "Press r to refresh or s to check which sources are searched.",
+            )
+        }
+    }
+
+    fn draw_table(&mut self, frame: &mut Frame, area: Rect) {
+        let compact = self.is_compact(area.width);
+        let area = if compact && !self.rows.is_empty() && area.height >= 5 {
+            let [table, context] = area.layout(&Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ]));
+            frame.render_widget(Paragraph::new(self.selection_line()), context);
+            table
+        } else {
+            area
+        };
+        self.table_area = area;
+        if self.rows.is_empty() {
+            let (title, hint) = self.empty_message();
+            let mut lines = vec![Line::raw(title).bold(), Line::default()];
+            lines.extend(
+                wrap(hint, area.width.saturating_sub(4).max(1))
+                    .into_iter()
+                    .map(|s| Line::raw(s).dim()),
+            );
+            let height = lines.len() as u16;
+            let top = area.y + area.height.saturating_sub(height) / 2;
+            frame.render_widget(
+                Paragraph::new(lines).centered(),
+                Rect::new(
+                    area.x,
+                    top,
+                    area.width,
+                    area.height.saturating_sub(top - area.y),
+                ),
+            );
+        } else {
+            let table = if self.is_compact(area.width) {
+                self.compact_table(area.width)
+            } else {
+                self.table_widget(Timestamp::now(), area.width)
+            };
+            frame.render_stateful_widget(table, area, &mut self.table);
+        }
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
-        let [header, body, footer] = frame.area().layout(&Layout::vertical([
+        let area = frame.area();
+        let filters = self.filter_lines(area.width);
+        let health = self.health_lines(area.width);
+        // Leave room for the list and footer even if many sources fail in a tiny terminal.
+        let status_height =
+            (filters.len() + health.len()).min(usize::from(area.height.saturating_sub(4)));
+        let [header, status, body, footer] = area.layout(&Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(status_height as u16),
             Constraint::Fill(1),
             Constraint::Length(1),
         ]));
-
+        self.split_preview =
+            matches!(self.mode, Mode::Preview(_)) && body.width >= 150 && !self.preview_fullscreen;
+        let table_width = if self.split_preview {
+            body.width / 2
+        } else {
+            body.width
+        };
+        let view_name = if self.is_compact(table_width) {
+            "compact"
+        } else {
+            "full"
+        };
+        let subtitle = self.subtitle();
+        let (summary, rest) = subtitle.split_once(" · ").unwrap_or((&subtitle, ""));
         frame.render_widget(
-            Paragraph::new(format!("{TITLE} — {}", self.subtitle()))
+            Paragraph::new(format!("{TITLE} — {summary} · {view_name} · {rest}"))
                 .centered()
-                .style(Style::new().reversed()),
+                .reversed(),
             header,
         );
+        frame.render_widget(
+            Paragraph::new(filters.into_iter().chain(health).collect::<Vec<_>>()),
+            status,
+        );
 
-        self.table_area = body;
-        let table = self.table_widget(Timestamp::now(), body.width);
-        frame.render_stateful_widget(table, body, &mut self.table);
+        self.preview_area = body;
+        let list_area = if self.split_preview {
+            let [list, details] = body.layout(&Layout::horizontal([
+                Constraint::Percentage(50),
+                Constraint::Percentage(50),
+            ]));
+            self.preview_area = details;
+            list
+        } else {
+            body
+        };
+        self.draw_table(frame, list_area);
         let footer_line = match &self.mode {
             Mode::Search => {
                 let mut spans = vec![
@@ -1300,6 +1644,34 @@ impl App {
                 spans.extend(manage::keys(&[("enter", "Keep"), ("esc", "Clear")]).spans);
                 Line::from(spans)
             }
+            Mode::Preview(view) if self.split_preview => manage::keys(&[
+                (
+                    "tab",
+                    if view.list_focus {
+                        "Focus details"
+                    } else {
+                        "Focus list"
+                    },
+                ),
+                (
+                    "↑↓",
+                    if view.list_focus {
+                        "Select PR"
+                    } else {
+                        "Scroll"
+                    },
+                ),
+                ("F", "Full screen"),
+                ("o", "Open"),
+                ("esc", "Close"),
+            ]),
+            Mode::Preview(_) if area.width >= 150 => manage::keys(&[
+                ("↑↓", "Scroll"),
+                ("←→", "Other PRs"),
+                ("F", "Split"),
+                ("o", "Open"),
+                ("esc", "Close"),
+            ]),
             Mode::Preview(_) => manage::keys(&[
                 ("↑↓", "Scroll"),
                 ("←→", "Other PRs"),
@@ -1311,16 +1683,19 @@ impl App {
             _ => footer_keys(footer.width),
         };
         frame.render_widget(footer_line, footer);
-
-        match &self.mode {
-            Mode::Table => {}
-            Mode::Sources(list) => {
-                manage::draw_list(frame, body, list, &self.source_rows(), &self.save_note());
+        match &mut self.mode {
+            Mode::Table | Mode::Search => {}
+            Mode::Palette(palette) => palette.draw(frame, body),
+            Mode::Sources(_) => {
+                let rows = self.source_rows();
+                let note = self.save_note();
+                if let Mode::Sources(list) = &self.mode {
+                    manage::draw_list(frame, body, list, &rows, &note);
+                }
             }
             Mode::Form(form) => form.draw(frame, body),
-            Mode::Help => draw_help(frame, body),
-            Mode::Search => {}
-            Mode::Preview(_) => self.draw_preview(frame, body),
+            Mode::Help(scroll) => draw_help(frame, body, scroll),
+            Mode::Preview(_) => self.draw_preview(frame, self.preview_area),
             Mode::Reviewers(picker) => picker.draw(frame, body),
             Mode::ConfirmQuit => draw_confirm_quit(frame, body),
         }
@@ -1347,6 +1722,13 @@ impl App {
         if view.loading && view.content.is_some() {
             title.push(Span::styled("loading… ", Style::new().dim()));
         }
+        if self.split_preview {
+            title.push(Span::raw(if view.list_focus {
+                "· list focused "
+            } else {
+                "· details focused "
+            }));
+        }
         // ↓ says there is more below
         let more = if view.scroll < view.max_scroll {
             Line::raw(" ↓ more ").right_aligned()
@@ -1359,6 +1741,11 @@ impl App {
                 .scroll((view.scroll.min(usize::from(u16::MAX)) as u16, 0))
                 .block(
                     Block::bordered()
+                        .border_style(if self.split_preview && !view.list_focus {
+                            Style::new().cyan()
+                        } else {
+                            Style::new()
+                        })
                         .title(Line::from(title))
                         .title_bottom(more)
                         .padding(Padding::horizontal(1)),
@@ -1372,19 +1759,32 @@ impl App {
             .iter()
             .map(|f| {
                 let (state, style) = match &f.state {
+                    State::Loading if f.error.is_some() => {
+                        ("retrying…".into(), Style::new().yellow())
+                    }
                     State::Loading => ("loading…".into(), Style::new().dim()),
                     State::Loaded => (format!("{} PRs", f.prs.len()), Style::new().green()),
-                    State::Failed(_) => ("failed".into(), Style::new().red()),
+                    State::Failed(_) => (
+                        f.last_success.map_or_else(
+                            || "failed · never loaded".into(),
+                            |t| format!("stale · last success {}", since(t, Timestamp::now())),
+                        ),
+                        Style::new().red(),
+                    ),
                 };
                 ListRow {
                     name: f.source.name().into(),
                     what: f.source.describe(),
                     state,
                     state_style: style,
-                    error: match &f.state {
-                        State::Failed(error) => Some(clean(error)),
-                        _ => None,
-                    },
+                    error: f
+                        .error
+                        .as_ref()
+                        .map(|e| clean(e))
+                        .or_else(|| match &f.state {
+                            State::Failed(error) => Some(clean(error)),
+                            _ => None,
+                        }),
                     cli: f.source.cli(),
                 }
             })
@@ -1402,6 +1802,140 @@ impl App {
                 "There is no home folder to save to, so changes last until you quit".into()
             }
         }
+    }
+
+    fn compact_table(&self, width: u16) -> Table<'static> {
+        let by_repo = self.group == Group::Repo;
+        let tiny = width < 65;
+        let group_header = if by_repo { "Repo" } else { "Author" };
+        let group_width = self
+            .rows
+            .iter()
+            .map(|p| {
+                Span::raw(if by_repo {
+                    p.repo_without(self.owner.as_deref())
+                } else {
+                    &p.author
+                })
+                .width()
+            })
+            .max()
+            .unwrap_or(0)
+            .max(group_header.len())
+            .min(usize::from((width / 6).max(4)));
+        let number_width = self
+            .rows
+            .iter()
+            .map(|p| {
+                if by_repo {
+                    p.tree.chars().count() + digits(p.number) + 1
+                } else {
+                    Span::raw(p.repo_without(self.owner.as_deref())).width() + digits(p.number) + 1
+                }
+            })
+            .max()
+            .unwrap_or(3)
+            .clamp(3, if tiny { 10 } else { 20 });
+        let mut last_group = None;
+        let rows = self.rows.iter().map(|p| {
+            let group_key = if by_repo { p.repo_url() } else { &p.author };
+            let group = if last_group == Some(group_key) {
+                String::new()
+            } else if by_repo {
+                p.repo_without(self.owner.as_deref()).to_owned()
+            } else {
+                p.author.clone()
+            };
+            last_group = Some(group_key);
+            let prefix = if by_repo {
+                &p.tree
+            } else {
+                p.repo_without(self.owner.as_deref())
+            };
+            let number = reference(prefix, p.number, number_width);
+            // Only exceptions carry emphasis. New PRs get a small marker rather than
+            // bolding almost the entire list on a busy day.
+            let marker = if p.conflict {
+                Span::styled("! ", Style::new().red())
+            } else if p.requested {
+                Span::styled("> ", Style::new().magenta())
+            } else if p.new {
+                Span::styled("• ", Style::new().blue().dim())
+            } else {
+                Span::raw("  ")
+            };
+            let title = Line::from(vec![marker, Span::raw(p.title.clone())]);
+            let (status, style) = match p.status {
+                Status::Approved => ("approved", Style::new().green().dim()),
+                Status::Changes => ("changes", Style::new().red()),
+                Status::Needs if p.requested => ("needs", Style::new().magenta()),
+                Status::Needs => ("needs", Style::new().dim()),
+            };
+            let ci = p.ci.map_or_else(Line::default, |ci| {
+                let style = if ci == crate::pr::Ci::Passed {
+                    Style::new().dim()
+                } else {
+                    Style::new().fg(ci.color())
+                };
+                let label = if tiny {
+                    match ci {
+                        crate::pr::Ci::Passed => "pass",
+                        crate::pr::Ci::Failing => "fail",
+                        crate::pr::Ci::Pending => "wait",
+                    }
+                } else {
+                    ci.label()
+                };
+                Line::styled(label, style)
+            });
+            let row = Row::new(vec![
+                Cell::from(Line::raw(group).dim()),
+                Cell::from(Line::raw(number).dim()),
+                Cell::from(title),
+                Cell::from(Line::styled(status, style)),
+                Cell::from(ci),
+            ]);
+            if p.draft { row.dim() } else { row }
+        });
+        Table::new(
+            rows,
+            [
+                Constraint::Length(group_width as u16),
+                Constraint::Length(number_width as u16),
+                Constraint::Fill(1),
+                Constraint::Length(8),
+                Constraint::Length(if tiny { 4 } else { 7 }),
+            ],
+        )
+        .header(
+            Row::new([
+                group_header,
+                if by_repo { "#" } else { "PR" },
+                "  Title",
+                "Review",
+                "CI",
+            ])
+            .bold(),
+        )
+        .column_spacing(1)
+        .row_highlight_style(Style::new().bg(Color::DarkGray).bold())
+    }
+
+    fn selection_line(&self) -> Line<'static> {
+        let Some(p) = self.selected() else {
+            return Line::default();
+        };
+        let mut parts = vec![
+            format!("{}#{}", p.repo, p.number),
+            p.host.clone(),
+            p.author.clone(),
+        ];
+        parts.extend(p.notes().into_iter().map(Note::label));
+        parts.push(format!("updated {}", since(p.updated, Timestamp::now())));
+        if let Some(lines) = p.lines {
+            parts.push(format!("+{} −{}", lines.added, lines.deleted));
+        }
+        Line::raw(clean(&parts.join(" · "))).dim()
     }
 
     /// The table, with as much as fits in `width`; see `FIT_STEPS`.
@@ -1458,6 +1992,9 @@ impl App {
     }
 
     fn scroll_columns(&mut self, by: isize) {
+        if self.is_compact(self.table_area.width) {
+            return;
+        }
         self.scroll = self.scroll.saturating_add_signed(by).min(self.max_scroll());
     }
 
@@ -1633,6 +2170,35 @@ impl View {
     }
 }
 
+/// Shorten a repository/tree prefix while always preserving the trailing PR number.
+fn reference(prefix: &str, number: u64, width: usize) -> String {
+    let suffix = format!("#{number}");
+    let room = width.saturating_sub(suffix.len());
+    if Span::raw(prefix).width() <= room {
+        return format!("{prefix}{suffix}");
+    }
+    let mut short = String::new();
+    for c in prefix.chars() {
+        if Span::raw(format!("{short}{c}")).width() >= room {
+            break;
+        }
+        short.push(c);
+    }
+    if room > 0 {
+        short.push('…');
+    }
+    format!("{short}{suffix}")
+}
+
+fn since(t: Timestamp, now: Timestamp) -> String {
+    let value = age(t, now);
+    if value == "now" {
+        "just now".into()
+    } else {
+        format!("{value} ago")
+    }
+}
+
 /// As many footer keys as fit in `width`, then the ones it always shows.
 fn footer_keys(width: u16) -> Line<'static> {
     // manage::keys draws each as " key " then " label  "
@@ -1672,7 +2238,7 @@ fn draw_confirm_quit(frame: &mut Frame, area: Rect) {
     );
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
+fn draw_help(frame: &mut Frame, area: Rect, scroll: &mut usize) {
     let key_width = HELP
         .iter()
         .map(|(k, _)| Span::raw(*k).width())
@@ -1692,15 +2258,23 @@ fn draw_help(frame: &mut Frame, area: Rect) {
     let width = 100.min(area.width);
     let notes = wrap(NOTES_HELP, width.saturating_sub(4).max(1));
     lines.extend(notes.into_iter().map(|line| Line::from(line).dim()));
-    lines.push(Line::from("Any key closes this.").dim());
+    lines.push(Line::from("Any other key closes this.").dim());
     let rect = manage::popup(area, width, lines.len() as u16 + 2);
+    *scroll = (*scroll).min(
+        lines
+            .len()
+            .saturating_sub(usize::from(rect.height.saturating_sub(2))),
+    );
     frame.render_widget(Clear, rect);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" Keys ".bold())
-                .padding(Padding::horizontal(1)),
-        ),
+        Paragraph::new(lines)
+            .scroll(((*scroll).min(usize::from(u16::MAX)) as u16, 0))
+            .block(
+                Block::bordered()
+                    .title(" Keys ".bold())
+                    .title_bottom(" ↑↓ / PgUp PgDn scroll · any other key closes ")
+                    .padding(Padding::horizontal(1)),
+            ),
         rect,
     );
 }
@@ -1908,6 +2482,316 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn help_can_scroll_to_the_last_shortcuts_on_a_short_terminal() {
+        let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        app.on_key(key(KeyCode::Char('?')));
+        screen(&mut app, 80, 16);
+        app.on_key(key(KeyCode::End));
+        assert!(screen(&mut app, 80, 16).join("\n").contains("Notes: new"));
+        app.on_key(key(KeyCode::Home));
+        assert!(
+            screen(&mut app, 80, 16)
+                .join("\n")
+                .contains("Search and run an action")
+        );
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn compact_rows_group_labels_and_keep_routine_states_quiet() {
+        let (mut app, _rx) = app(Group::User, vec![github()]);
+        let mut prs: Vec<_> = (1..=2)
+            .map(|n| pr("GitHub", "collaboration-engine", n, "amy", Status::Approved))
+            .collect();
+        for p in &mut prs {
+            p.ci = Some(Ci::Passed);
+            p.title = format!("Title {}", p.number);
+        }
+        app.loaded(0, Ok(prs.clone()));
+        for p in &prs {
+            app.seen.unmark(p);
+        }
+        app.show();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..100).map(|x| buffer[(x, 3)].symbol()).collect();
+        assert!(row.starts_with("    "), "{row}"); // author is only on the first row
+        assert!(row.contains("#2"), "{row}");
+        assert!(!row.contains("[new]"));
+        let title = row[..row.find("Title 2").unwrap()].chars().count() as u16;
+        assert!(!buffer[(title, 3)].modifier.contains(Modifier::BOLD));
+        let approved = row[..row.find("approved").unwrap()].chars().count() as u16;
+        assert_eq!(buffer[(approved, 3)].fg, Color::Green);
+        assert!(buffer[(approved, 3)].modifier.contains(Modifier::DIM));
+        let passed = row[..row.find("passed").unwrap()].chars().count() as u16;
+        assert_eq!(buffer[(passed, 3)].fg, Color::Reset);
+        assert!(buffer[(passed, 3)].modifier.contains(Modifier::DIM));
+        for prefix in ["collaboration-engine", "工程平台工程平台"] {
+            let label = reference(prefix, 12345, 14);
+            assert!(label.ends_with("#12345"));
+            assert!(Span::raw(label).width() <= 14);
+        }
+        assert_eq!(reference("app", 7, 10), "app#7");
+    }
+
+    #[test]
+    fn compact_view_prioritises_titles_and_full_view_is_still_available() {
+        let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        let mut p = pr("GitHub", "billing", 42, "amy", Status::Changes);
+        p.title = "Fix the login page".into();
+        app.loaded(0, Ok(vec![p]));
+        assert_eq!(app.compact, None);
+        let compact = screen(&mut app, 80, 8).join("\n");
+        assert!(compact.contains("Fix the login page"));
+        assert!(compact.contains("Review"));
+        assert!(!compact.contains("Comments"));
+        app.on_key(key(KeyCode::Char('t')));
+        let full = screen(&mut app, 80, 8).join("\n");
+        assert!(full.contains("Comments"));
+        app.on_key(key(KeyCode::Right));
+        assert_eq!(app.scroll, 1);
+        screen(&mut app, 160, 8);
+        assert!(!app.is_compact(80)); // explicit choice survives a resize
+        app.on_key(key(KeyCode::Char('t')));
+        assert_eq!(app.scroll, 0);
+        assert!(app.is_compact(160));
+    }
+
+    #[test]
+    fn filters_show_unique_totals_and_reset_together() {
+        let (mut app, _rx) = app(Group::Repo, vec![github(), forgejo()]);
+        let mut p = pr("GitHub", "app", 1, "amy", Status::Needs);
+        p.requested = true;
+        p.mine = true;
+        app.loaded(
+            0,
+            Ok(vec![
+                p.clone(),
+                pr("GitHub", "app", 2, "bao", Status::Approved),
+            ]),
+        );
+        app.loaded(1, Ok(vec![p])); // same PR in two sources counts once
+        app.filter.mine = true;
+        app.filter.for_you = true;
+        app.filter.text = "app".into();
+        app.show();
+        let text = screen(&mut app, 100, 10).join("\n");
+        assert!(text.contains("1 of 2 PRs"), "{text}");
+        assert!(text.contains("[mine] [for you]"));
+        assert!(text.contains("X reset all"));
+        app.on_key(key(KeyCode::Char('X')));
+        assert_eq!(app.filter, Filter::default());
+        assert_eq!(app.rows.len(), 2);
+        assert!(app.filter_lines(80).is_empty());
+    }
+
+    #[test]
+    fn palette_runs_the_same_actions_as_shortcuts_and_can_be_cancelled() {
+        let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        let run = |app: &mut App, query: &str| {
+            app.on_key(key(KeyCode::Char(':')));
+            for c in query.chars() {
+                app.on_key(key(KeyCode::Char(c)));
+            }
+            app.on_key(key(KeyCode::Enter));
+        };
+        run(&mut app, "full table");
+        assert_eq!(app.compact, Some(false));
+        run(&mut app, "failing CI filter");
+        assert!(app.filter.failing);
+        run(&mut app, "group author");
+        assert_eq!(app.group, Group::User);
+        run(&mut app, "reset filters");
+        assert_eq!(app.filter, Filter::default());
+        app.on_key(key(KeyCode::Char(':')));
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(!app.quit);
+        assert!(screen(&mut app, 80, 12).join("\n").contains("Actions"));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn failed_sources_stay_visible_during_retries_and_recover_independently() {
+        let (mut app, rx) = app(Group::Repo, vec![github(), forgejo()]);
+        app.loaded(0, Ok(vec![pr("GitHub", "app", 1, "amy", Status::Needs)]));
+        app.feeds[0].last_success = Some(Timestamp::now() - jiff::SignedDuration::from_mins(8));
+        app.loaded(0, Err("HTTP 401: bad credentials".into()));
+        app.toasts.clear(); // warning must survive after a toast disappears
+        let text = screen(&mut app, 110, 12).join("\n");
+        assert!(
+            text.contains("GitHub: refresh failed · last success 8m ago"),
+            "{text}"
+        );
+        assert_eq!(app.rows.len(), 1); // stale PRs remain usable
+        app.feeds[1].state = State::Loading;
+        app.on_key(key(KeyCode::Char('R'))); // works even with another source in flight
+        assert_eq!(app.feeds[0].state, State::Loading);
+        assert!(
+            screen(&mut app, 110, 12)
+                .join("\n")
+                .contains("GitHub: retrying")
+        );
+        assert!(
+            app.source_rows()[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("401")
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Msg::Loaded(id, result) => app.loaded(id, result),
+            _ => panic!("expected the retried source"),
+        }
+        assert!(app.feeds[0].error.is_none());
+        assert!(app.feeds[0].last_success.is_some());
+        assert!(app.health_lines(110).is_empty());
+        assert_eq!(app.feeds[1].state, State::Loading);
+    }
+
+    #[test]
+    fn empty_states_explain_loading_filtering_success_and_failure() {
+        let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        assert_eq!(app.empty_message().0, "Loading pull requests…");
+        app.loaded(0, Ok(vec![]));
+        assert_eq!(app.empty_message().0, "No open pull requests");
+        app.loaded(0, Ok(vec![pr("GitHub", "app", 1, "amy", Status::Needs)]));
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(app.empty_message().0, "Filters hide every PR");
+        assert!(
+            screen(&mut app, 80, 10)
+                .join("\n")
+                .contains("Press X to reset")
+        );
+        app.loaded(0, Err("offline".into()));
+        app.toasts.clear();
+        assert_eq!(app.empty_message().0, "All sources failed");
+        assert!(
+            screen(&mut app, 80, 10)
+                .join("\n")
+                .contains("Press R to retry")
+        );
+    }
+
+    #[test]
+    fn split_preview_tracks_selection_focus_and_terminal_size() {
+        let (mut app, rx) = app(Group::Repo, vec![github()]);
+        app.load_preview = |_, p| {
+            Ok(Preview {
+                body: format!("About #{}\n{}", p.number, "Long description.\n".repeat(40)),
+                ..Preview::default()
+            })
+        };
+        app.loaded(
+            0,
+            Ok(vec![
+                pr("GitHub", "app", 1, "amy", Status::Needs),
+                pr("GitHub", "app", 2, "amy", Status::Needs),
+            ]),
+        );
+        let answer = |app: &mut App| match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Msg::Previewed(url, result) => app.previewed(url, result),
+            _ => panic!("expected preview"),
+        };
+        app.on_key(key(KeyCode::Char('p')));
+        answer(&mut app);
+        let text = screen(&mut app, 160, 20).join("\n");
+        assert!(app.split_preview);
+        assert!(text.contains("About #1"));
+        assert!(text.contains("list focused"));
+        assert_eq!(app.table_area.width, 80);
+        app.on_key(key(KeyCode::Down));
+        answer(&mut app);
+        assert_eq!(selected_number(&app), Some(2));
+        assert!(screen(&mut app, 160, 20).join("\n").contains("About #2"));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Down));
+        assert!(matches!(&app.mode, Mode::Preview(v) if !v.list_focus && v.scroll == 1));
+        app.on_key(key(KeyCode::Left)); // browse from details without stealing focus
+        answer(&mut app);
+        assert!(matches!(&app.mode, Mode::Preview(v) if !v.list_focus && v.pr.number == 1));
+        app.on_key(key(KeyCode::Char('F')));
+        screen(&mut app, 160, 20);
+        assert!(!app.split_preview);
+        app.on_key(key(KeyCode::Char('F')));
+        screen(&mut app, 80, 20);
+        assert!(!app.split_preview);
+        screen(&mut app, 160, 20);
+        assert!(app.split_preview);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 2,
+            row: app.table_area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.on_event(Event::Mouse(click));
+        answer(&mut app);
+        assert!(matches!(&app.mode, Mode::Preview(v) if v.pr.number == 2 && v.list_focus));
+        app.on_event(Event::Mouse(click)); // selecting the same row must not open a browser
+        screen(&mut app, 160, 20);
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: app.preview_area.x + 2,
+            row: app.preview_area.y + 3,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(&app.mode, Mode::Preview(v) if !v.list_focus && v.scroll > 0));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Table));
+    }
+
+    #[test]
+    fn split_preview_can_scan_unread_prs_without_skipping_the_next_one() {
+        let (mut app, rx) = app(Group::Repo, vec![github()]);
+        app.load_preview = |_, _| Ok(Preview::default());
+        app.loaded(
+            0,
+            Ok((1..=3)
+                .map(|n| pr("GitHub", "app", n, "amy", Status::Needs))
+                .collect()),
+        );
+        let prs = app.rows.clone();
+        for p in prs {
+            app.seen.unmark(&p);
+        }
+        app.filter.new = true;
+        app.show();
+        app.on_key(key(KeyCode::Char('p'))); // #1 leaves the unread list
+        screen(&mut app, 160, 20);
+        assert_eq!(selected_number(&app), Some(2));
+        app.on_key(key(KeyCode::Down));
+        assert!(matches!(&app.mode, Mode::Preview(v) if v.pr.number == 2));
+        // Replies for both PRs may arrive in either order; neither can replace the other.
+        for _ in 0..2 {
+            if let Msg::Previewed(url, result) = rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                app.previewed(url, result);
+            }
+        }
+        assert!(matches!(&app.mode, Mode::Preview(v) if v.pr.number == 2 && !v.loading));
+    }
+
+    #[test]
+    fn new_panels_fit_small_terminals_without_panicking() {
+        let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        app.loaded(0, Ok(vec![]));
+        app.on_key(key(KeyCode::Char(':')));
+        for (width, height) in [(1, 1), (20, 5), (40, 8), (80, 24)] {
+            screen(&mut app, width, height);
+        }
+        app.on_key(key(KeyCode::Esc));
+        app.filter.mine = true;
+        app.filter.text = "a long query that wraps on narrow terminals".into();
+        app.loaded(0, Err("offline".into()));
+        app.toasts.clear();
+        for (width, height) in [(1, 1), (20, 5), (40, 8)] {
+            screen(&mut app, width, height);
+        }
     }
 
     #[test]
@@ -2216,7 +3100,7 @@ mod tests {
         app.feeds.iter_mut().for_each(|f| f.state = State::Loading);
         assert_eq!(
             app.subtitle(),
-            "0 PRs · by user · mine · approved only · loading Forgejo and GitHub…"
+            "0 of 0 PRs · by user · loading Forgejo and GitHub…"
         );
     }
 
@@ -2537,7 +3421,7 @@ mod tests {
             ERROR_TIMEOUT,
         );
         let lines = screen(&mut app, 130, 12);
-        assert!(lines[0].contains("Open PRs — 3 PRs · by repo"));
+        assert!(lines[0].contains("Open PRs — 3 PRs · full · by repo"));
         // Every PR is from one host, so there is no Host column
         assert!(
             lines[1].starts_with(
@@ -2613,6 +3497,7 @@ mod tests {
     fn a_stack_shows_as_a_tree_by_repo_and_as_notes_by_user() {
         use crate::pr::tests::on;
         let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        app.compact = Some(false);
         let pr = |n, author| pr("GitHub", "app", n, author, Status::Needs);
         app.feeds[0].prs = vec![
             pr(1, "amy"),
@@ -2654,6 +3539,7 @@ mod tests {
     #[test]
     fn a_narrow_table_saves_space_then_scrolls_with_the_arrows() {
         let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        app.compact = Some(false);
         let mut p = pr("GitHub", "billing", 4012, "AlexandraNoble", Status::Changes);
         p.title = "Show the new invoice page to the beta testers".into();
         p.ci = Some(Ci::Passed);
@@ -2699,6 +3585,7 @@ mod tests {
     #[test]
     fn scrolled_to_the_lines_their_space_stays_under_the_slash() {
         let (mut app, _rx) = app(Group::Repo, vec![github()]);
+        app.compact = Some(false);
         let mut p = pr("GitHub", "billing", 4012, "amy", Status::Needs);
         p.lines = Some(Lines {
             added: 7,
@@ -2798,7 +3685,11 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(matches!(app.mode, Mode::Table));
         assert_eq!(app.filter.text, "login ");
-        assert!(app.subtitle().contains("matching \"login\""));
+        assert!(
+            app.filter_lines(100)
+                .iter()
+                .any(|l| l.to_string().contains("matching \"login\""))
+        );
 
         // esc in the table clears them
         app.on_key(key(KeyCode::Esc));
@@ -2818,7 +3709,13 @@ mod tests {
             app.on_key(key(KeyCode::Char(c)));
         }
         assert!(app.filter.for_you && app.filter.failing && app.filter.hide_drafts);
-        assert!(app.subtitle().contains("for you · failing CI · no drafts"));
+        let filters = app
+            .filter_lines(120)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(filters.contains("[for you] [failing CI] [no drafts]"));
         app.on_key(key(KeyCode::Char('f')));
         assert!(!app.filter.failing);
     }

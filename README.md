@@ -62,13 +62,17 @@ while it runs, and `/` changes the words. It reloads every SECONDS (default 60).
 | Key | Action |
 |-----|--------|
 | `enter`, `o`, click the cursor row | Open the PR in the browser, and mark it as seen |
-| `p` | Preview the PR, and mark it as seen |
+| `p` | Preview the PR, and mark it as seen; splits beside the list at 150 columns or wider |
+| `t` | Switch between compact and full table views |
+| `:` | Search and run an action |
+| `X` | Reset every filter, including search words |
 | `c` | Open the PR's CI runs |
 | `v` | Show who reviews the PR; with writes on, ask people to review it or stop asking them |
 | `/` | Filter by words in the repo, number, title, author or host; `enter` keeps them, `esc` clears them |
 | `esc` | Clear the words |
 | `y` | Copy the PR's URL |
 | `r` | Reload now |
+| `R` | Retry failed sources, even while other sources load |
 | `m` | Only PRs you opened |
 | `a` / `n` | Only approved PRs / only PRs that need review |
 | `w` | Only PRs that ask for your review |
@@ -80,13 +84,39 @@ while it runs, and `/` changes the words. It reloads every SECONDS (default 60).
 | `space` | Mark the PR as seen, or as new again |
 | `b` | Turn desktop notifications on or off |
 | `↑` `↓` `PgUp` `PgDn` `Home` `End`, scroll | Move the cursor |
-| `←` `→`, sideways scroll | Scroll the columns; Repo and # stay |
+| `←` `→`, sideways scroll | In the full table, scroll columns; Repo and # stay |
 | `?` | Show every key |
 | `q`, `ctrl+c` | Quit; with `confirm_quit` on, `q` asks first: `enter` or `y` quits, `esc` or `n` cancels, and `ctrl+c` still quits at once |
 
-The footer shows as many keys as fit, and `?` shows them all.
+The footer shows as many keys as fit. `?` lists the shortcuts (`↑` / `↓` scroll); `:` opens a searchable
+action palette. Type words such as `failing CI`, `full table`, `group author` or `sources`,
+choose with `↑` / `↓`, and press `enter`. `esc` closes it without changing anything.
+
+![Searchable actions in the TUI](docs/actions.svg)
+
+Active filters appear together above the table, with a count such as `7 of 42 PRs`.
+The total counts each PR once even if several sources find it. `X` resets all filters;
+`esc` in the table clears just the search words.
+
+![Active filters and a persistent source warning](docs/filters.svg)
+
+A failed source keeps its previous PRs and a persistent warning with the time of its last
+successful refresh. `R` retries failed sources; `s` shows the error and lets you retry one
+source with `r`. The warning stays during retries and clears after a successful refresh.
+When the list is empty, it explains whether sources are loading, no PRs are open, filters
+hide the results, or sources failed, with the relevant next action.
 
 ## The table
+
+Below 120 columns, the table defaults to a compact view: repo, number, title, review
+status and CI. Group labels appear once, titles use normal weight, and successful checks
+are dim. A small `•` marks unread PRs, `>` marks requested reviews, and `!` marks conflicts.
+The line below the list shows the selected PR's full reference, host, author, notes and age.
+Long repository names shorten while preserving the PR number. Wider terminals default to
+the full table described below. `t` switches views and keeps that choice until you quit,
+including across terminal resizes. The action palette also offers each view directly.
+
+![Compact view grouped by author](docs/compact-authors.svg)
 
 The CI column is `passed`, `failing` or `pending`, and blank when the last commit has no
 checks. The Notes column says when a PR changed since you last saw it (`new`), asks for your
@@ -130,12 +160,14 @@ is on, the Notes column says `on #N`. A branch from a fork can't have PRs stacke
 
 ### Narrow terminals
 
-When the title has less than 25 columns, the table puts one space between the columns and
-shortens `changes requested` to `changes`. Nothing else hides: `→` scrolls the columns after
-`#` to the left, so the title gets their room, and `‹` shows that some are hidden. `←`
-brings them back.
+The compact view keeps titles readable without horizontal scrolling. At very small
+widths, CI labels shorten to `pass`, `fail` and `wait`.
 
-![The same PRs in 92 columns, scrolled past Host, Status and CI](docs/narrow.svg)
+![The compact table in 92 columns](docs/narrow.svg)
+
+The full view remains available with `t`. When the title has less than 25 columns, it
+reduces spacing and shortens `changes requested` to `changes`. `→` scrolls the metadata
+columns to give the title more room; `←` brings them back. Repo and # stay fixed.
 
 ## Notifications
 
@@ -157,11 +189,19 @@ Without either, it asks the terminal to show one (OSC 9), which some terminals d
 ## Preview
 
 `p` shows the PR under the cursor: its description, the checks on its last commit that
-didn't pass, the files it changes, and its last 10 comments and reviews. `↑` `↓` `PgUp`
-`PgDn` scroll, `←` `→` go to the PR above or below in the table, and `esc` goes back. `o`,
-`c` and `y` work as in the table.
+didn't pass, the files it changes, and its last 10 comments and reviews. At 150 columns or
+wider, the list stays on the left and details appear on the right. The list starts with
+focus: `↑` / `↓` select and load another PR. `tab` moves focus to the details, where
+`↑` / `↓` and `PgUp` / `PgDn` scroll. Clicking or scrolling in either pane focuses it.
+`F` switches between split and full-screen previews on wide terminals.
+
+Smaller terminals use a full-screen preview, with `↑` / `↓` scrolling the details.
+In either layout, `←` / `→` browse adjacent PRs, and `esc` goes back to the table.
+`o`, `c` and `y` open the PR, open its checks and copy its URL.
 
 ![The preview of a PR with a pending check and three comments](docs/preview.svg)
+
+![The list and preview side by side on a wide terminal](docs/split-preview.svg)
 
 It loads each time it opens, and shows the last preview of that PR while it loads. For a
 Forgejo or Gitea source that uses tea, tea doesn't give the files or each check, so the

@@ -16,6 +16,7 @@ mod desktop;
 mod http;
 mod manage;
 mod notify;
+mod palette;
 mod pr;
 mod preview;
 mod reviewers;
@@ -47,7 +48,7 @@ use crate::seen::Seen;
                   Keys: enter/o open the PR in the browser, p preview it, v ask for reviews \
                   (with --writes or writes = true in the config file), \
                   y copy its URL, \
-                  r reload now, \
+                  r reload now, R retry failed sources, t switch table view, : actions, X reset filters, \
                   m/a/n/w/u/f/d/g toggle the flags, / changes the words, space marks the PR \
                   as seen, b turns notifications on or off, s add, edit and delete sources, ? every key, q quit.\n\
                   A PR is new when it changed since you last opened or previewed it; \

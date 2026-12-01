@@ -187,8 +187,10 @@ fn demo() -> App {
     for p in all.iter().filter(|p| [418, 88, 1302].contains(&p.number)) {
         app.seen.unmark(p);
     }
-    app.feeds[2].state =
-        State::Failed("HTTP 401: Bad credentials (https://ghe.acme.dev/api/graphql)".into());
+    let error = "HTTP 401: Bad credentials (https://ghe.acme.dev/api/graphql)".to_owned();
+    app.feeds[2].state = State::Failed(error.clone());
+    app.feeds[2].error = Some(error);
+    app.feeds[2].last_success = Some(now - SignedDuration::from_mins(8));
     app.updated = date(2026, 11, 4)
         .at(9, 41, 27, 0)
         .to_zoned_datetime(TimeZone::system())
@@ -212,10 +214,13 @@ fn screenshots() {
     save("sources", &mut app, 140, 15);
     app.mode = Mode::Table;
 
-    for _ in 0..3 {
-        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    }
     save("narrow", &mut app, 92, 15);
+    app.group = Group::User;
+    app.show();
+    save("compact-authors", &mut app, 100, 18);
+    app.group = Group::Repo;
+    app.show();
+    app.table.select(Some(1));
     app.scroll = 0;
 
     // api #418, with what the host says about it, as if it loaded
@@ -225,6 +230,7 @@ fn screenshots() {
         view.loading = false;
     }
     save("preview", &mut app, 100, 30);
+    save("split-preview", &mut app, 180, 30);
 
     // Who api #418 asks, and a team ticked, with writes on as `v` needs
     app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -252,6 +258,18 @@ fn screenshots() {
     }
     app.on_key(key(' '));
     save("reviewers", &mut app, 100, 18);
+
+    let mut app = demo();
+    app.on_key(key(':'));
+    for c in "filter".chars() {
+        app.on_key(key(c));
+    }
+    save("actions", &mut app, 100, 24);
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.filter.for_you = true;
+    app.filter.new = true;
+    app.show();
+    save("filters", &mut app, 100, 15);
 }
 
 /// What the host says about api #418.
