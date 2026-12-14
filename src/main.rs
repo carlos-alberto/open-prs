@@ -82,8 +82,13 @@ struct Args {
     /// Leave out draft PRs
     #[arg(short = 'd', long)]
     hide_drafts: bool,
-    /// Only PRs with all these words in the repo, number, title, author or host
-    #[arg(long, value_name = "WORDS", default_value = "")]
+    /// Filter by words or attributes (e.g. -author:renovate -draft:true); prefix with - to exclude
+    #[arg(
+        long,
+        value_name = "WORDS",
+        default_value = "",
+        allow_hyphen_values = true
+    )]
     text: String,
     /// Group by repo or author
     #[arg(short, long, value_enum, default_value_t = Group::Repo)]
@@ -122,6 +127,24 @@ struct Args {
     /// Show Forgejo or Gitea PRs through gt's credentials for this instance (repeatable)
     #[arg(long, value_name = "URL")]
     gt: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_accepts_exclusions_without_treating_them_as_flags() {
+        let args = Args::try_parse_from([
+            "open_prs",
+            "--text",
+            "-author:renovate -draft:true",
+            "--hide-drafts",
+        ])
+        .unwrap();
+        assert_eq!(args.text, "-author:renovate -draft:true");
+        assert!(args.hide_drafts);
+    }
 }
 
 fn main() -> ExitCode {

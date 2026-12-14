@@ -211,7 +211,7 @@ pub struct Filter {
     /// Only PRs with failing CI
     pub failing: bool,
     pub hide_drafts: bool,
-    /// Words that must all be in the PR's repo, number, title, author or host, in any case
+    /// Words and attribute qualifiers; prefix a term with `-` to exclude it.
     pub text: String,
 }
 
@@ -227,16 +227,7 @@ impl Filter {
     }
 
     fn matches_text(&self, p: &Pr) -> bool {
-        let mut words = self.text.split_whitespace().peekable();
-        if words.peek().is_none() {
-            return true;
-        }
-        let haystack = format!(
-            "{}#{} {} {} {}",
-            p.repo, p.number, p.title, p.author, p.host
-        )
-        .to_lowercase();
-        words.all(|word| haystack.contains(&word.to_lowercase()))
+        matches_text(p, &self.text)
     }
 
     /// What it leaves out, for the subtitle.
@@ -265,6 +256,43 @@ impl Filter {
         }
         parts
     }
+}
+
+/// Shared by saved source filters, the CLI and the interactive text filter.
+pub fn matches_text(p: &Pr, text: &str) -> bool {
+    if text.trim().is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{}#{} {} {} {}",
+        p.repo, p.number, p.title, p.author, p.host
+    )
+    .to_lowercase();
+    text.split_whitespace().all(|word| {
+        let (excluded, term) = word
+            .strip_prefix('-')
+            .filter(|term| !term.is_empty())
+            .map_or((false, word), |term| (true, term));
+        let term = term.to_lowercase();
+        let matched = match term.split_once(':') {
+            Some(("author", value)) => p.author.eq_ignore_ascii_case(value),
+            Some(("repo", value)) => p.repo.eq_ignore_ascii_case(value),
+            Some(("owner", value)) => p.owner().eq_ignore_ascii_case(value),
+            Some(("host", value)) => p.host.eq_ignore_ascii_case(value),
+            Some(("number", value)) => p.number.to_string() == value,
+            Some(("title", value)) => p.title.to_lowercase().contains(value),
+            Some(("draft", "true")) => p.draft,
+            Some(("draft", "false")) => !p.draft,
+            Some(("status", value)) => match p.status {
+                Status::Approved => value == "approved",
+                Status::Changes => value == "changes",
+                Status::Needs => value == "needs",
+            },
+            Some(("ci", value)) => p.ci.map_or(value == "none", |ci| ci.label() == value),
+            _ => haystack.contains(&term),
+        };
+        matched != excluded
+    })
 }
 
 /// The owner of every PR, if they all have the same one, so the table can leave it out.
@@ -572,6 +600,45 @@ pub mod tests {
         assert_eq!(numbers(&prs, &text("amy github")), [1, 2, 3]);
         assert_eq!(numbers(&prs, &text("page bob")), Vec::<u64>::new());
         assert_eq!(text(" login ").describe(), ["matching \"login\""]);
+    }
+
+    #[test]
+    fn attributes_and_exclusions_work_on_every_host() {
+        for host in ["GitHub", "Forgejo", "Gitea"] {
+            let mut prs = [
+                pr(host, "app", 1, "renovate", Status::Needs),
+                pr(host, "app", 2, "amy", Status::Approved),
+                pr(host, "docs", 3, "amy", Status::Needs),
+            ];
+            prs[0].title = "Update dependencies".into();
+            prs[1].title = "Fix dependencies page".into();
+            prs[1].draft = true;
+            prs[1].ci = Some(Ci::Failing);
+            let filtered = |text: &str| {
+                numbers(
+                    &prs,
+                    &Filter {
+                        text: text.into(),
+                        ..Filter::default()
+                    },
+                )
+            };
+            assert_eq!(filtered("-author:RENOVATE"), [2, 3]);
+            assert_eq!(filtered("-author:amy -repo:acme/docs"), [1]);
+            assert_eq!(filtered("dependencies -author:renovate"), [2]);
+            assert_eq!(filtered("-dependencies"), [3]);
+            assert_eq!(filtered("repo:ACME/APP -draft:true"), [1]);
+            assert_eq!(filtered("-status:approved"), [1, 3]);
+            assert_eq!(filtered("-ci:failing"), [1, 3]);
+            assert_eq!(filtered("ci:none"), [1, 3]);
+            assert_eq!(filtered("title:UPDATE"), [1]);
+            assert_eq!(filtered("author:amy number:3"), [3]);
+            assert_eq!(filtered(&format!("owner:acme host:{host}")), [1, 2, 3]);
+            // An author or repo qualifier is exact, not an accidental substring.
+            assert_eq!(filtered("-author:amy-bot -repo:acme/ap"), [1, 2, 3]);
+            prs[2].title = "Fix prefix:suffix handling".into();
+            assert!(matches_text(&prs[2], "prefix:suffix"));
+        }
     }
 
     #[test]

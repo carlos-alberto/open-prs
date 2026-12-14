@@ -180,7 +180,7 @@ const HELP: [(&str, &str); 29] = [
     ),
     (
         "/",
-        "Filter by words in the repo, number, title, author or host",
+        "Filter by words or attributes; -author:renovate or -draft:true excludes matches",
     ),
     ("esc", "Clear the words"),
     (":", "Search and run an action"),

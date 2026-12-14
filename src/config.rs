@@ -17,6 +17,8 @@ pub const DEFAULT_QUERY: &str = "involves:@me";
 pub struct Source {
     /// The name the user gave, if any; see `name()`
     pub name: Option<String>,
+    /// Shared attribute filter, applied to the PRs this source returns.
+    pub filter: String,
     pub kind: Kind,
 }
 
@@ -71,6 +73,7 @@ impl Source {
     pub fn github(query: &str, hostname: Option<String>, name: Option<String>) -> Self {
         Source {
             name,
+            filter: String::new(),
             kind: Kind::GitHub {
                 query: query.into(),
                 hostname,
@@ -83,6 +86,7 @@ impl Source {
     pub fn forgejo(login: &str, owner: Option<String>, name: Option<String>) -> Self {
         Source {
             name,
+            filter: String::new(),
             kind: Kind::Forgejo {
                 login: Login::Tea(login.into()),
                 owner,
@@ -94,6 +98,7 @@ impl Source {
     pub fn forgejo_gt(url: &str, owner: Option<String>, name: Option<String>) -> Self {
         Self {
             name,
+            filter: String::new(),
             kind: Kind::Forgejo {
                 login: Login::Gt { url: url.into() },
                 owner,
@@ -106,6 +111,7 @@ impl Source {
     pub fn forgejo_api(url: &str, owner: Option<String>, name: Option<String>) -> Self {
         Source {
             name,
+            filter: String::new(),
             kind: Kind::Forgejo {
                 login: Login::Token {
                     url: url.into(),
@@ -166,7 +172,7 @@ impl Source {
 
     /// What it searches, in a few words.
     pub fn describe(&self) -> String {
-        match &self.kind {
+        let description = match &self.kind {
             Kind::GitHub { query, .. } => format!("{}: {query}", self.host()),
             Kind::Forgejo { login, owner } => {
                 let at = match login {
@@ -179,6 +185,11 @@ impl Source {
                     None => at,
                 }
             }
+        };
+        if self.filter.is_empty() {
+            description
+        } else {
+            format!("{description}, filter: {}", self.filter)
         }
     }
 
@@ -302,6 +313,7 @@ struct File {
 enum Entry {
     Github {
         name: Option<String>,
+        filter: Option<String>,
         query: Option<String>,
         hostname: Option<String>,
         auth: Option<Auth>,
@@ -311,6 +323,7 @@ enum Entry {
     #[serde(alias = "gitea")]
     Forgejo {
         name: Option<String>,
+        filter: Option<String>,
         login: Option<String>,
         url: Option<String>,
         owner: Option<String>,
@@ -439,6 +452,7 @@ fn source(entry: Entry) -> Result<Source> {
     match entry {
         Entry::Github {
             name,
+            filter,
             query,
             hostname,
             auth,
@@ -456,6 +470,7 @@ fn source(entry: Entry) -> Result<Source> {
             let query = query.unwrap_or_else(|| DEFAULT_QUERY.into());
             Ok(Source {
                 name,
+                filter: filter.unwrap_or_default(),
                 kind: Kind::GitHub {
                     query,
                     hostname,
@@ -465,6 +480,7 @@ fn source(entry: Entry) -> Result<Source> {
         }
         Entry::Forgejo {
             name,
+            filter,
             login,
             url,
             owner,
@@ -517,6 +533,7 @@ fn source(entry: Entry) -> Result<Source> {
             };
             Ok(Source {
                 name,
+                filter: filter.unwrap_or_default(),
                 kind: Kind::Forgejo { login, owner },
             })
         }
@@ -667,6 +684,11 @@ fn write(table: &mut Table, source: &Source) {
         set(table, "kind", Some(kind));
     }
     set(table, "name", source.name.as_deref());
+    set(
+        table,
+        "filter",
+        (!source.filter.is_empty()).then_some(source.filter.as_str()),
+    );
     for (key, value) in keys {
         set(table, key, value);
     }
@@ -712,6 +734,31 @@ fn set(table: &mut Table, key: &str, new: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_filters_round_trip_for_every_backend_and_can_be_removed() {
+        for (i, source) in [
+            Source::github(DEFAULT_QUERY, None, None),
+            Source::github(DEFAULT_QUERY, None, None).with_token(Token::default()),
+            Source::forgejo("home", None, None),
+            Source::forgejo_gt("https://git.example.com", None, None),
+            Source::forgejo_api("https://git.example.com", None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut filtered = source.clone();
+            filtered.filter = "-author:renovate -draft:true".into();
+            let file = TempFile::new(&format!("filter-{i}"), None);
+            save(&file.0, &[], &Change::Add(filtered.clone())).unwrap();
+            let current = parse(&file.read()).unwrap();
+            assert_eq!(current, [filtered.clone()]);
+            assert!(filtered.describe().contains(&filtered.filter));
+            save(&file.0, &current, &Change::Update(0, source.clone())).unwrap();
+            assert_eq!(parse(&file.read()).unwrap(), [source]);
+            assert!(!file.read().contains("filter ="));
+        }
+    }
 
     #[test]
     fn gt_sources_round_trip_and_flags_select_the_host() {

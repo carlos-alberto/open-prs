@@ -145,6 +145,7 @@ enum Field {
     Login,
     Url,
     Owner,
+    Filter,
     Token,
 }
 
@@ -159,6 +160,7 @@ impl Field {
             Field::Login => "Login",
             Field::Url => "URL",
             Field::Owner => "Owner",
+            Field::Filter => "Filter",
             Field::Token => "Token",
         }
     }
@@ -187,6 +189,7 @@ pub struct Form {
     login: String,
     url: String,
     owner: String,
+    filter: String,
     /// A new token, typed or pasted; it never shows
     token: String,
     /// The keychain has a token for the source it edits
@@ -226,6 +229,7 @@ impl Form {
             login: String::new(),
             url: String::new(),
             owner: String::new(),
+            filter: String::new(),
             token: String::new(),
             saved: false,
             kept: Token::default(),
@@ -248,6 +252,7 @@ impl Form {
         let mut form = Form::add(logins);
         form.editing = Some(index);
         form.name = source.name.clone().unwrap_or_default();
+        form.filter = source.filter.clone();
         form.token_auth = source.token().is_some();
         form.kept = source.token().cloned().unwrap_or_default();
         form.saved = saved;
@@ -290,6 +295,7 @@ impl Form {
         if self.token_auth {
             fields.push(Field::Token);
         }
+        fields.push(Field::Filter);
         fields
     }
 
@@ -302,6 +308,7 @@ impl Form {
             Field::Login => &self.login,
             Field::Url => &self.url,
             Field::Owner => &self.owner,
+            Field::Filter => &self.filter,
             Field::Token => &self.token,
         }
     }
@@ -315,6 +322,7 @@ impl Form {
             Field::Login => Some(&mut self.login),
             Field::Url => Some(&mut self.url),
             Field::Owner => Some(&mut self.owner),
+            Field::Filter => Some(&mut self.filter),
             Field::Token => Some(&mut self.token),
         }
     }
@@ -342,6 +350,7 @@ impl Form {
             Field::Login => "a name from `tea logins list`".into(),
             Field::Url => "such as https://git.example.com".into(),
             Field::Owner => "any".into(),
+            Field::Filter => "such as -author:renovate -draft:true".into(),
             Field::Token if self.saved => "in the keychain; type or paste to replace it".into(),
             Field::Token if self.kept != Token::default() => {
                 "from token_command or token_env in the config file".into()
@@ -436,7 +445,7 @@ impl Form {
         let given = |s: &str| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
         let name = given(&self.name);
         let owner = given(&self.owner);
-        let source = match (self.github, self.token_auth) {
+        let mut source = match (self.github, self.token_auth) {
             (true, token_auth) => {
                 let query = given(&self.query).unwrap_or_else(|| DEFAULT_QUERY.into());
                 let source = Source::github(&query, given(&self.hostname), name);
@@ -466,6 +475,7 @@ impl Form {
                     .map_err(|e| (cap(&format!("{e:#}")), Field::Url))?;
                 Source {
                     name,
+                    filter: String::new(),
                     kind: Kind::Forgejo {
                         login: Login::Token {
                             url,
@@ -477,6 +487,7 @@ impl Form {
                 }
             }
         };
+        source.filter = self.filter.trim().to_owned();
         Ok(source)
     }
 
@@ -749,6 +760,29 @@ mod tests {
         match form.on_key(key(KeyCode::Enter)) {
             FormAction::Save(source, _) => Some(source),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn filters_can_be_edited_and_cleared_on_every_backend() {
+        for mut source in [
+            Source::github(DEFAULT_QUERY, None, None),
+            Source::github(DEFAULT_QUERY, None, None).with_token(Token::default()),
+            Source::forgejo("home", None, None),
+            Source::forgejo_gt("https://git.example.com", None, None),
+            Source::forgejo_api("https://git.example.com", None, None),
+        ] {
+            source.filter = "-author:renovate".into();
+            let mut form = Form::edit(0, &source, vec![], true);
+            assert!(form.fields().contains(&Field::Filter));
+            assert_eq!(saved(&mut form), Some(source.clone()));
+            form.focus = Field::Filter;
+            typed(&mut form, " -draft:true");
+            source.filter.push_str(" -draft:true");
+            assert_eq!(saved(&mut form), Some(source.clone()));
+            form.filter.clear();
+            source.filter.clear();
+            assert_eq!(saved(&mut form), Some(source));
         }
     }
 

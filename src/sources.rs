@@ -41,7 +41,10 @@ pub fn fetch(source: &Source) -> Result<Vec<Pr>> {
         } => forgejo_api(source.name(), &Gt { url }, owner.as_deref()),
         Kind::Forgejo { owner, .. } => forgejo_api(source.name(), &api(source)?, owner.as_deref()),
     };
-    refused(source, found)
+    refused(source, found).map(|mut prs| {
+        prs.retain(|pr| crate::pr::matches_text(pr, &source.filter));
+        prs
+    })
 }
 
 /// The description, checks, files and last comments of `pr`, which `source` found.

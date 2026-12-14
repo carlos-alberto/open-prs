@@ -243,6 +243,40 @@ Each source is a GitHub search, or the PRs on a Forgejo or Gitea. They come from
 
 GitHub sources exclude PRs in archived repositories.
 
+Every source supports a saved `filter`, including Forgejo and Gitea with token, gt or tea
+authentication. Edit it in the source's **Filter** field under `s`, or in the config file:
+
+```toml
+[[source]]
+kind = "forgejo"
+auth = "gt"
+url = "https://git.example.com"
+owner = "acme"
+filter = "-author:renovate -repo:acme/legacy -draft:true"
+```
+
+The same syntax works in `/` and `--text`, where it applies across all sources:
+`open_prs --text '-author:renovate -draft:true'`. Prefix any term with `-` to exclude
+matches. Plain words match text in the repo, number, title, author or host; all terms must
+match, ignoring case. Attribute qualifiers are:
+
+| Qualifier | Matches |
+| --- | --- |
+| `author:amy` | Exact author login |
+| `repo:acme/app` | Exact repository, including owner |
+| `owner:acme` | Exact repository owner |
+| `host:Codeberg` | Exact source display name (the Host column) |
+| `number:42` | Exact PR number |
+| `title:dependencies` | Text contained in the title |
+| `draft:true`, `draft:false` | Draft state |
+| `status:approved`, `status:changes`, `status:needs` | Review status |
+| `ci:passed`, `ci:failing`, `ci:pending`, `ci:none` | CI state |
+
+Separate terms with spaces. For example, `dependencies -author:renovate` shows PRs
+matching “dependencies” from other authors. Saved source filters apply on each refresh,
+before deduplication and notifications. `X` clears the temporary TUI filters; edit the
+source to change its saved filter. GitHub's `query` remains its native search syntax.
+
 ```toml
 notify = true                  # desktop notifications; b sets it; default false
 writes = true                  # let v change the reviewers on the host; default false
